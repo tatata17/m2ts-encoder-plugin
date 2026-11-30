@@ -12,12 +12,15 @@ m2ts-encoder のプラグイン: 録画の傷を調べる(ts / m2ts)
   ・スクランブル      … 暗号がかかったままのパケット(再生もエンコードもできない部分)
   それぞれ、録画の先頭から何分何秒あたりかを出します(時刻は、録画に入っている時計=PCR から求めます)。
 
-・ファイルは読むだけで、変更しません。ffmpeg は、映像・音声の見分けにだけ使います。
+・ファイルは読むだけで、変更しません。ffprobe を、映像・音声の見分けにだけ使います(ffmpeg は使いません)。
 ・結果は、行を選ぶと下に出ます。「結果を保存...」で、テキストに書き出せます。
 ・「結果を録画の横に残す」にすると、録画と同じフォルダに「名前.傷.txt」を作ります(傷が無かったファイルには作りません)。
 
 使い方: 「ツール」→「プラグインフォルダを開く」で開くフォルダにこのファイルを置き、アプリを起動しなおします。
         「ツール」→「プラグイン」→「録画の傷を調べる...」から、調べたい ts / m2ts を選びます。
+
+本体の内部の関数を借りています: find_ffprobe(ffprobe の場所を探す)。
+本体の更新のあとで動かなくなったら、まずここを疑ってください(借りられないときは、自前の探し方に切りかえます)。
 """
 import json
 import os
@@ -28,7 +31,7 @@ import sys
 import threading
 
 PLUGIN_API_VERSION = 1
-PLUGIN_VERSION = "2026.12.01.1"
+PLUGIN_VERSION = "2026.12.01.2"
 
 MENU_LABEL = "録画の傷を調べる..."
 WINDOW_TITLE = "録画の傷を調べる(ts / m2ts)"
@@ -43,6 +46,7 @@ COLUMNS = (("video", "映像の欠落", 100), ("audio", "音声の欠落", 100),
            ("error", "受信エラー", 90), ("scrambled", "スクランブル", 100))
 NOT_YET, WORKING, FAILED = "まだ調べていません", "調べています...", "調べられませんでした: "
 START_LABEL = "調べる"
+REQUIRED_TOOLS = ("ffprobe",)      # 無いと始められないもの
 REDO_DONE = True
 LOG_PREFIX = "[録画の傷] "
 SKIP_PREFIXES = ()
@@ -356,44 +360,6 @@ def expand_paths(paths, extensions, skip_marks=()):
     return unique, ignored
 
 
-def run_ffmpeg(cmd, duration=0.0, progress=lambda fraction: None, should_stop=lambda: False, on_process=lambda proc: None):
-    """ffmpeg を動かす(-progress pipe:1 を付けたコマンド)。失敗・中止は ToolError"""
-    errors = []
-    proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                            creationflags=_NO_WINDOW)
-    on_process(proc)
-    reader = threading.Thread(target=lambda: errors.extend(
-        line.decode("utf-8", errors="replace").rstrip() for line in proc.stderr), daemon=True)
-    reader.start()
-    for raw in proc.stdout:
-        if should_stop():
-            proc.kill()
-            break
-        line = raw.decode("ascii", errors="replace").strip()
-        if line.startswith("out_time_ms=") and duration > 0:
-            try:
-                progress(min(1.0, int(line.split("=", 1)[1]) / 1_000_000 / duration))
-            except ValueError:
-                pass
-    proc.wait()
-    reader.join(timeout=5)
-    if should_stop():
-        raise ToolError("中止しました")
-    if proc.returncode != 0:
-        raise ToolError("ffmpeg が失敗しました: " + (" / ".join(errors[-3:]) or f"終了コード {proc.returncode}"))
-    return errors
-
-
-def backup_path_for(path):
-    """元のファイルを残すときの名前(名前.mkv.old。すでにあれば .old1, .old2 …)"""
-    candidate = path + ".old"
-    number = 1
-    while os.path.exists(candidate):
-        candidate = f"{path}.old{number}"
-        number += 1
-    return candidate
-
-
 def _make_window_class(tk, ttk, messagebox, filedialog):
     class ToolWindow(tk.Toplevel):
         """
@@ -539,6 +505,11 @@ def _make_window_class(tk, ttk, messagebox, filedialog):
                 return
             self.paths, self.results = [], {}
             self.tree.delete(*self.tree.get_children())
+            try:
+                while True:
+                    self._queue.get_nowait()             # 前の処理の、まだ画面に出していない知らせは捨てる
+            except queue.Empty:
+                pass
             self.progress.configure(value=0)
             self.detail_var.set("")
             self._update_buttons()
@@ -548,8 +519,9 @@ def _make_window_class(tk, ttk, messagebox, filedialog):
             if self._busy() or not self.paths:
                 return
             tools = {name: find_tool(self.app_module, name) for name in ("ffmpeg", "ffprobe")}
-            if not all(tools.values()):
-                messagebox.showerror(WINDOW_TITLE, "ffmpeg / ffprobe が見つかりません。\n「ツール」→「環境セットアップ...」で確かめてください。",
+            missing = [name for name in REQUIRED_TOOLS if not tools.get(name)]
+            if missing:
+                messagebox.showerror(WINDOW_TITLE, " / ".join(missing) + " が見つかりません。\n「ツール」→「環境セットアップ...」で確かめてください。",
                                      parent=self)
                 return
             todo = [i for i in range(len(self.paths)) if (self.results.get(i) or {}).get("tag") != "ok" or REDO_DONE]
@@ -588,13 +560,18 @@ def _make_window_class(tk, ttk, messagebox, filedialog):
                         on_process=lambda proc: setattr(self, "_proc", proc))
                 except ToolError as e:
                     reason = str(e)
-                    result = {"state": reason, "tag": "skip"} if reason.startswith(SKIP_PREFIXES) \
-                        else {"state": FAILED + reason, "tag": "ng"}
+                    if self._stop:                       # 中止は、失敗に数えない(行は「まだ」の扱いに戻す)
+                        result = {"state": "中止しました", "tag": ""}
+                    elif reason.startswith(SKIP_PREFIXES):
+                        result = {"state": reason, "tag": "skip"}
+                    else:
+                        result = {"state": FAILED + reason, "tag": "ng"}
                 except Exception as e:  # noqa: BLE001
                     result = {"state": f"{FAILED}{type(e).__name__}: {e}", "tag": "ng"}
                 finally:
                     self._proc = None
-                counts[result.get("tag") or "ok"] = counts.get(result.get("tag") or "ok", 0) + 1
+                if result.get("tag"):
+                    counts[result["tag"]] = counts.get(result["tag"], 0) + 1
                 log(f"{name}: {result['state']}")
                 self._queue.put(("row", index, result))
             text = summary_text(counts) + ("(途中で中止しました)" if self._stop else "")
@@ -614,11 +591,31 @@ def _make_window_class(tk, ttk, messagebox, filedialog):
                         pass
 
         def _poll(self):
+            """裏の処理からの知らせを、画面に出す。途中で失敗しても、次の回は必ず動かす(ここが止まると、画面が固まったままになる)"""
             if self._closed:
                 return
             try:
+                self._drain()
+            except Exception as e:  # noqa: BLE001
+                try:
+                    self.host.log(f"[プラグイン] 画面の更新で失敗しました: {type(e).__name__}: {e}")
+                except Exception:  # noqa: BLE001
+                    pass
+            finally:
+                if not self._closed:
+                    try:
+                        self._update_buttons()
+                        self.after(150, self._poll)
+                    except Exception:  # noqa: BLE001
+                        pass                             # 画面がもう無い
+
+        def _drain(self):
+            try:
                 while True:
                     kind, *rest = self._queue.get_nowait()
+                    if rest and isinstance(rest[0], int) and not isinstance(rest[0], bool) and kind not in ("status", "progress") \
+                            and (rest[0] >= len(self.paths) or not self.tree.exists(str(rest[0]))):
+                        continue                         # 一覧を空にしたあとに届いた、古い行の知らせ
                     if kind == "row":
                         index, result = rest
                         if result.get("tag"):
@@ -633,8 +630,6 @@ def _make_window_class(tk, ttk, messagebox, filedialog):
                         self.progress.configure(value=rest[0] * 100.0)
             except queue.Empty:
                 pass
-            self._update_buttons()
-            self.after(150, self._poll)
 
         def _close(self):
             if self._busy():

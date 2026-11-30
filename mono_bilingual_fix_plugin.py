@@ -17,6 +17,9 @@ m2ts-encoder のプラグイン: モノラル二か国語を、まちがえて�
 使い方: 「ツール」→「プラグインフォルダを開く」で開くフォルダにこのファイルを置き、アプリを起動しなおします。
         「ツール」→「プラグイン」→「モノラル二か国語に直す...」から、直したい mkv / mp4 を選びます。
         ドラッグ&ドロップで足すには、本体のツールの画面と同じく、tkinterdnd2 が必要です(pip install tkinterdnd2)。
+
+本体の内部の関数を借りています: find_ffmpeg / find_ffprobe(ffmpeg の場所を探す)。
+本体の更新のあとで動かなくなったら、まずここを疑ってください(借りられないときは、自前の探し方に切りかえます)。
 """
 import json
 import os
@@ -27,7 +30,7 @@ import sys
 import threading
 
 PLUGIN_API_VERSION = 1
-PLUGIN_VERSION = "2026.12.01.1"
+PLUGIN_VERSION = "2026.12.01.2"
 
 MENU_LABEL = "モノラル二か国語に直す..."
 TITLE_MAIN, TITLE_SUB, TITLE_BOTH = "主音声", "副音声", "主/副"     # 本体の「モノラル二か国語」と同じ名前
@@ -377,6 +380,11 @@ def _make_window_class(tk, ttk, messagebox, filedialog):
                 return
             self.paths = []
             self.tree.delete(*self.tree.get_children())
+            try:
+                while True:
+                    self._queue.get_nowait()             # 前の処理の、まだ画面に出していない知らせは捨てる
+            except queue.Empty:
+                pass
             self.progress.configure(value=0)
             self._update_buttons()
 
@@ -431,7 +439,9 @@ def _make_window_class(tk, ttk, messagebox, filedialog):
                     self.host.log(f"[二か国語に直す] 完了: {name}(元のファイル: {os.path.basename(backup)})")
                 except FixError as e:
                     reason = str(e)
-                    if reason.startswith("すでに直っています"):
+                    if self._stop:                       # 中止は、失敗に数えない(行は「まだ」の扱いに戻す)
+                        self._queue.put(("row", index, "中止しました", ""))
+                    elif reason.startswith("すでに直っています"):
                         skipped += 1
                         self._queue.put(("row", index, reason, "skip"))
                     else:
@@ -462,11 +472,31 @@ def _make_window_class(tk, ttk, messagebox, filedialog):
                         pass
 
         def _poll(self):
+            """裏の処理からの知らせを、画面に出す。途中で失敗しても、次の回は必ず動かす(ここが止まると、画面が固まったままになる)"""
             if self._closed:
                 return
             try:
+                self._drain()
+            except Exception as e:  # noqa: BLE001
+                try:
+                    self.host.log(f"[プラグイン] 画面の更新で失敗しました: {type(e).__name__}: {e}")
+                except Exception:  # noqa: BLE001
+                    pass
+            finally:
+                if not self._closed:
+                    try:
+                        self._update_buttons()
+                        self.after(150, self._poll)
+                    except Exception:  # noqa: BLE001
+                        pass                             # 画面がもう無い
+
+        def _drain(self):
+            try:
                 while True:
                     kind, *rest = self._queue.get_nowait()
+                    if rest and isinstance(rest[0], int) and not isinstance(rest[0], bool) and kind not in ("status", "progress") \
+                            and (rest[0] >= len(self.paths) or not self.tree.exists(str(rest[0]))):
+                        continue                         # 一覧を空にしたあとに届いた、古い行の知らせ
                     if kind == "row":
                         index, text, tag = rest
                         self.tree.item(str(index), values=(os.path.basename(self.paths[index]), text),
@@ -478,8 +508,6 @@ def _make_window_class(tk, ttk, messagebox, filedialog):
                         self.progress.configure(value=rest[0] * 100.0)
             except queue.Empty:
                 pass
-            self._update_buttons()
-            self.after(150, self._poll)
 
         def _close(self):
             if self._busy():

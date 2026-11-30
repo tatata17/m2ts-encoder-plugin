@@ -17,10 +17,16 @@ m2ts-encoder のプラグイン: 音声の並びを直す(MKV / MP4)
   できたファイルは、「名前_fixed」という別の名前で作るか、元の名前に入れかえるかを選べます
   (入れかえるときは、元のファイルを「名前.old」として残します)。
 
+  注意: 詰め直すときに写すのは、映像・音声・字幕・添付(フォントなど)です。それ以外の、ffmpeg が種類を見分けられない
+  付随のデータは、写されずに落ちます(ふつうの録画のエンコード結果には、入っていません)。
+
 (単体のツール mkv_interleave_fix.pyw を、プラグインにしたものです)
 
 使い方: 「ツール」→「プラグインフォルダを開く」で開くフォルダにこのファイルを置き、アプリを起動しなおします。
         「ツール」→「プラグイン」→「音声の並びを直す...」から、調べたい mkv / mp4 を選びます。
+
+本体の内部の関数を借りています: find_ffmpeg / find_ffprobe(ffmpeg の場所を探す)。
+本体の更新のあとで動かなくなったら、まずここを疑ってください(借りられないときは、自前の探し方に切りかえます)。
 """
 import os
 import queue
@@ -30,7 +36,7 @@ import sys
 import threading
 
 PLUGIN_API_VERSION = 1
-PLUGIN_VERSION = "2026.12.01.1"
+PLUGIN_VERSION = "2026.12.01.2"
 
 MENU_LABEL = "音声の並びを直す..."
 WINDOW_TITLE = "音声の並びを直す(MKV / MP4)"
@@ -46,6 +52,7 @@ SKIP_MARKS = (TEMP_MARK, OUT_SUFFIX + ".")
 COLUMNS = (("lead", "音声の先行(秒)", 130),)
 NOT_YET, WORKING, FAILED = "まだ調べていません", "調べています...", "直せませんでした: "
 START_LABEL = "はじめる"
+REQUIRED_TOOLS = ("ffmpeg", "ffprobe")      # 無いと始められないもの
 REDO_DONE = False
 LOG_PREFIX = "[音声の並び] "
 SKIP_PREFIXES = ("問題ありません",)
@@ -105,6 +112,9 @@ def read_packets(ffprobe, path, should_stop=lambda: False, on_process=lambda p: 
         proc.wait()
     if should_stop():
         raise ToolError("中止しました")
+    if proc.returncode != 0:
+        # 途中で読めなくなったファイルを、読めた所までの結果で「問題なし」と言わないように
+        raise ToolError("ファイルを最後まで読めませんでした(壊れているか、動画ファイルではありません)")
     if not packets:
         raise ToolError("ファイルの中身を調べられませんでした(動画ファイルではないか、壊れています)")
     return packets
@@ -449,6 +459,11 @@ def _make_window_class(tk, ttk, messagebox, filedialog):
                 return
             self.paths, self.results = [], {}
             self.tree.delete(*self.tree.get_children())
+            try:
+                while True:
+                    self._queue.get_nowait()             # 前の処理の、まだ画面に出していない知らせは捨てる
+            except queue.Empty:
+                pass
             self.progress.configure(value=0)
             self.detail_var.set("")
             self._update_buttons()
@@ -458,8 +473,9 @@ def _make_window_class(tk, ttk, messagebox, filedialog):
             if self._busy() or not self.paths:
                 return
             tools = {name: find_tool(self.app_module, name) for name in ("ffmpeg", "ffprobe")}
-            if not all(tools.values()):
-                messagebox.showerror(WINDOW_TITLE, "ffmpeg / ffprobe が見つかりません。\n「ツール」→「環境セットアップ...」で確かめてください。",
+            missing = [name for name in REQUIRED_TOOLS if not tools.get(name)]
+            if missing:
+                messagebox.showerror(WINDOW_TITLE, " / ".join(missing) + " が見つかりません。\n「ツール」→「環境セットアップ...」で確かめてください。",
                                      parent=self)
                 return
             todo = [i for i in range(len(self.paths)) if (self.results.get(i) or {}).get("tag") != "ok" or REDO_DONE]
@@ -498,13 +514,18 @@ def _make_window_class(tk, ttk, messagebox, filedialog):
                         on_process=lambda proc: setattr(self, "_proc", proc))
                 except ToolError as e:
                     reason = str(e)
-                    result = {"state": reason, "tag": "skip"} if reason.startswith(SKIP_PREFIXES) \
-                        else {"state": FAILED + reason, "tag": "ng"}
+                    if self._stop:                       # 中止は、失敗に数えない(行は「まだ」の扱いに戻す)
+                        result = {"state": "中止しました", "tag": ""}
+                    elif reason.startswith(SKIP_PREFIXES):
+                        result = {"state": reason, "tag": "skip"}
+                    else:
+                        result = {"state": FAILED + reason, "tag": "ng"}
                 except Exception as e:  # noqa: BLE001
                     result = {"state": f"{FAILED}{type(e).__name__}: {e}", "tag": "ng"}
                 finally:
                     self._proc = None
-                counts[result.get("tag") or "ok"] = counts.get(result.get("tag") or "ok", 0) + 1
+                if result.get("tag"):
+                    counts[result["tag"]] = counts.get(result["tag"], 0) + 1
                 log(f"{name}: {result['state']}")
                 self._queue.put(("row", index, result))
             text = summary_text(counts) + ("(途中で中止しました)" if self._stop else "")
@@ -524,11 +545,31 @@ def _make_window_class(tk, ttk, messagebox, filedialog):
                         pass
 
         def _poll(self):
+            """裏の処理からの知らせを、画面に出す。途中で失敗しても、次の回は必ず動かす(ここが止まると、画面が固まったままになる)"""
             if self._closed:
                 return
             try:
+                self._drain()
+            except Exception as e:  # noqa: BLE001
+                try:
+                    self.host.log(f"[プラグイン] 画面の更新で失敗しました: {type(e).__name__}: {e}")
+                except Exception:  # noqa: BLE001
+                    pass
+            finally:
+                if not self._closed:
+                    try:
+                        self._update_buttons()
+                        self.after(150, self._poll)
+                    except Exception:  # noqa: BLE001
+                        pass                             # 画面がもう無い
+
+        def _drain(self):
+            try:
                 while True:
                     kind, *rest = self._queue.get_nowait()
+                    if rest and isinstance(rest[0], int) and not isinstance(rest[0], bool) and kind not in ("status", "progress") \
+                            and (rest[0] >= len(self.paths) or not self.tree.exists(str(rest[0]))):
+                        continue                         # 一覧を空にしたあとに届いた、古い行の知らせ
                     if kind == "row":
                         index, result = rest
                         if result.get("tag"):
@@ -543,8 +584,6 @@ def _make_window_class(tk, ttk, messagebox, filedialog):
                         self.progress.configure(value=rest[0] * 100.0)
             except queue.Empty:
                 pass
-            self._update_buttons()
-            self.after(150, self._poll)
 
         def _close(self):
             if self._busy():

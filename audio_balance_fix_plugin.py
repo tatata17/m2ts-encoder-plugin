@@ -11,7 +11,8 @@ m2ts-encoder のプラグイン: 左右の音量差を直す
        ・上げたあとの最大が -3 dB を超えないところまで(音割れを避ける)
        ・上げる量は、最大 24 dB まで
   3. リミッターをかけて、AAC(192 kbps)にする
-  4. できたファイルの音声は2本: 1本目=左右をそろえた音声 / 2本目=元の音声(そのまま)
+  4. できたファイルの音声: 1本目=左右をそろえた音声 / 2本目=元の音声(そのまま)
+     元のファイルに音声が2本以上あるときは、1本目だけを直し、2本目から先はそのまま写します(1本も落としません)
 
 ・元のファイルは変更しません。同じフォルダに、新しいファイル(名前の後ろに「_左右補正」)を作ります。
 ・左右の差が 1 dB に満たないファイルは、何もしません。
@@ -19,6 +20,9 @@ m2ts-encoder のプラグイン: 左右の音量差を直す
 
 使い方: 「ツール」→「プラグインフォルダを開く」で開くフォルダにこのファイルを置き、アプリを起動しなおします。
         「ツール」→「プラグイン」→「左右の音量差を直す...」から、直したい動画を選びます。
+
+本体の内部の関数を借りています: find_ffmpeg / find_ffprobe(ffmpeg の場所を探す)。
+本体の更新のあとで動かなくなったら、まずここを疑ってください(借りられないときは、自前の探し方に切りかえます)。
 """
 import json
 import os
@@ -30,7 +34,7 @@ import sys
 import threading
 
 PLUGIN_API_VERSION = 1
-PLUGIN_VERSION = "2026.12.01.2"
+PLUGIN_VERSION = "2026.12.01.3"
 
 MENU_LABEL = "左右の音量差を直す..."
 WINDOW_TITLE = "左右の音量差を直す"
@@ -46,6 +50,7 @@ SKIP_MARKS = (TEMP_MARK, OUT_SUFFIX.lower() + ".")
 COLUMNS = (("left", "左(平均 / 最大)", 150), ("right", "右(平均 / 最大)", 150), ("gain", "上げる量", 130))
 NOT_YET, WORKING, FAILED = "まだ調べていません", "調べています...", "直せませんでした: "
 START_LABEL = "はじめる"
+REQUIRED_TOOLS = ("ffmpeg", "ffprobe")      # 無いと始められないもの
 REDO_DONE = False
 LOG_PREFIX = "[左右の音量差] "
 SKIP_PREFIXES = ("左右の差が", "音声が", "これ以上")
@@ -134,19 +139,27 @@ def output_path_for(path):
     return base + OUT_SUFFIX + ext
 
 
-def build_command(ffmpeg, src, dst, side, gain):
+def build_command(ffmpeg, src, dst, side, gain, audio_count=1, with_subs=True):
+    """
+    音声の1本目を直して、できたファイルの音声を「直した音声 / 元の1本目 / 元の2本目から先(そのまま)」の順に並べる。
+    with_subs: 字幕も写す(入れ物が同じ mkv→mkv / mp4→mp4 のときだけ。ts などの字幕は、mp4 に入らない)
+    """
     fix = ("[L]volume={g}dB[NL];[NL][R]" if side == "L" else "[R]volume={g}dB[NR];[L][NR]").format(g=gain)
     graph = ("[0:a:0]channelsplit=channel_layout=stereo[L][R];" + fix
              + "join=inputs=2:channel_layout=stereo[bal];[bal]alimiter=limit=0.89:attack=5:release=50[afix]")
     cmd = [ffmpeg, "-hide_banner", "-nostdin", "-y", "-loglevel", "error", "-nostats", "-progress", "pipe:1",
            "-fflags", "+discardcorrupt", "-i", src, "-filter_complex", graph,
-           "-map", "0:v", "-map", "[afix]", "-map", "0:a:0"]
-    if os.path.splitext(src)[1].lower() == os.path.splitext(dst)[1].lower():
-        cmd += ["-map", "0:s?"]                  # 字幕は、入れ物が同じ(mkv→mkv / mp4→mp4)ときだけ写す。ts などの字幕は、mp4 に入らない
-    cmd += ["-c", "copy", "-c:a:0", "aac", "-b:a:0", "192k", "-c:a:1", "copy",
-           "-metadata:s:a:0", "language=jpn", "-metadata:s:a:1", "language=jpn",
-           "-metadata:s:a:0", "title=左右をそろえた音声", "-metadata:s:a:1", "title=元の音声",
-           "-disposition:a:0", "default", "-disposition:a:1", "0"]
+           "-map", "0:v", "-map", "[afix]"]
+    for number in range(max(1, audio_count)):        # 元の音声は、1本も落とさない
+        cmd += ["-map", f"0:a:{number}"]
+    if with_subs and os.path.splitext(src)[1].lower() == os.path.splitext(dst)[1].lower():
+        cmd += ["-map", "0:s?"]
+    cmd += ["-c", "copy", "-c:a:0", "aac", "-b:a:0", "192k",
+            "-metadata:s:a:0", "language=jpn", "-metadata:s:a:1", "language=jpn",
+            "-metadata:s:a:0", "title=左右をそろえた音声", "-metadata:s:a:1", "title=元の音声",
+            "-disposition:a:0", "default"]
+    for number in range(1, max(1, audio_count) + 1):
+        cmd += [f"-disposition:a:{number}", "0"]
     if dst.lower().endswith(".mp4"):
         cmd += ["-movflags", "+faststart"]
     return cmd + [dst]
@@ -181,13 +194,26 @@ def process_file(path, tools, options, app_module=None, log=lambda s: None, prog
         raise ToolError(f"同じ名前のファイルが、すでにあります: {os.path.basename(target)}")
     base, ext = os.path.splitext(target)
     tmp = base + TEMP_MARK.rstrip(".") + ext
+    notes = []
+    if len(audio) > 1:
+        notes.append(f"音声 {len(audio)} 本のうち、1本目を直しました(2本目から先は、そのまま)")
     try:
-        cmd = build_command(tools["ffmpeg"], path, tmp, side, gain)
-        log("実行: " + subprocess.list2cmdline(cmd))
-        run_ffmpeg(cmd, info["duration"], lambda f: progress(share + f * (1 - share)), should_stop, on_process)
+        same_container = os.path.splitext(path)[1].lower() == os.path.splitext(tmp)[1].lower()
+        for with_subs in ((True, False) if same_container else (False,)):
+            cmd = build_command(tools["ffmpeg"], path, tmp, side, gain, len(audio), with_subs)
+            log("実行: " + subprocess.list2cmdline(cmd))
+            try:
+                run_ffmpeg(cmd, info["duration"], lambda f: progress(share + f * (1 - share)), should_stop, on_process)
+                break
+            except ToolError:
+                if should_stop() or not with_subs:
+                    raise
+                # 字幕が、この入れ物に写せない種類のことがある(画像の字幕を mp4 に、など)。字幕なしで、もう一度
+                log("字幕を写せなかった可能性があるので、字幕なしでやりなおします")
+                notes.append("字幕は入れられませんでした")
         out = probe(tools["ffprobe"], tmp)
-        if len([s for s in out["streams"] if s.get("codec_type") == "audio"]) != 2:
-            raise ToolError("できたファイルの音声が、2本になっていません")
+        if len([s for s in out["streams"] if s.get("codec_type") == "audio"]) != len(audio) + 1:
+            raise ToolError("できたファイルの音声の本数が、合っていません")
         if info["duration"] > 0 and abs(out["duration"] - info["duration"]) > max(2.0, info["duration"] * 0.01):
             raise ToolError("できたファイルの長さが、元と違います")
         os.rename(tmp, target)
@@ -199,7 +225,8 @@ def process_file(path, tools, options, app_module=None, log=lambda s: None, prog
                 os.remove(tmp)
         except OSError:
             pass
-    return {"state": f"直しました → {os.path.basename(target)}", "tag": "ok", "values": values, "detail": detail}
+    extra = "".join(" / " + n for n in notes)
+    return {"state": f"直しました → {os.path.basename(target)}{extra}", "tag": "ok", "values": values, "detail": detail + extra}
 
 
 # ---- 画面のうち、このプラグインだけの部分
@@ -310,16 +337,6 @@ def run_ffmpeg(cmd, duration=0.0, progress=lambda fraction: None, should_stop=la
     if proc.returncode != 0:
         raise ToolError("ffmpeg が失敗しました: " + (" / ".join(errors[-3:]) or f"終了コード {proc.returncode}"))
     return errors
-
-
-def backup_path_for(path):
-    """元のファイルを残すときの名前(名前.mkv.old。すでにあれば .old1, .old2 …)"""
-    candidate = path + ".old"
-    number = 1
-    while os.path.exists(candidate):
-        candidate = f"{path}.old{number}"
-        number += 1
-    return candidate
 
 
 def _make_window_class(tk, ttk, messagebox, filedialog):
@@ -467,6 +484,11 @@ def _make_window_class(tk, ttk, messagebox, filedialog):
                 return
             self.paths, self.results = [], {}
             self.tree.delete(*self.tree.get_children())
+            try:
+                while True:
+                    self._queue.get_nowait()             # 前の処理の、まだ画面に出していない知らせは捨てる
+            except queue.Empty:
+                pass
             self.progress.configure(value=0)
             self.detail_var.set("")
             self._update_buttons()
@@ -476,8 +498,9 @@ def _make_window_class(tk, ttk, messagebox, filedialog):
             if self._busy() or not self.paths:
                 return
             tools = {name: find_tool(self.app_module, name) for name in ("ffmpeg", "ffprobe")}
-            if not all(tools.values()):
-                messagebox.showerror(WINDOW_TITLE, "ffmpeg / ffprobe が見つかりません。\n「ツール」→「環境セットアップ...」で確かめてください。",
+            missing = [name for name in REQUIRED_TOOLS if not tools.get(name)]
+            if missing:
+                messagebox.showerror(WINDOW_TITLE, " / ".join(missing) + " が見つかりません。\n「ツール」→「環境セットアップ...」で確かめてください。",
                                      parent=self)
                 return
             todo = [i for i in range(len(self.paths)) if (self.results.get(i) or {}).get("tag") != "ok" or REDO_DONE]
@@ -516,13 +539,18 @@ def _make_window_class(tk, ttk, messagebox, filedialog):
                         on_process=lambda proc: setattr(self, "_proc", proc))
                 except ToolError as e:
                     reason = str(e)
-                    result = {"state": reason, "tag": "skip"} if reason.startswith(SKIP_PREFIXES) \
-                        else {"state": FAILED + reason, "tag": "ng"}
+                    if self._stop:                       # 中止は、失敗に数えない(行は「まだ」の扱いに戻す)
+                        result = {"state": "中止しました", "tag": ""}
+                    elif reason.startswith(SKIP_PREFIXES):
+                        result = {"state": reason, "tag": "skip"}
+                    else:
+                        result = {"state": FAILED + reason, "tag": "ng"}
                 except Exception as e:  # noqa: BLE001
                     result = {"state": f"{FAILED}{type(e).__name__}: {e}", "tag": "ng"}
                 finally:
                     self._proc = None
-                counts[result.get("tag") or "ok"] = counts.get(result.get("tag") or "ok", 0) + 1
+                if result.get("tag"):
+                    counts[result["tag"]] = counts.get(result["tag"], 0) + 1
                 log(f"{name}: {result['state']}")
                 self._queue.put(("row", index, result))
             text = summary_text(counts) + ("(途中で中止しました)" if self._stop else "")
@@ -542,11 +570,31 @@ def _make_window_class(tk, ttk, messagebox, filedialog):
                         pass
 
         def _poll(self):
+            """裏の処理からの知らせを、画面に出す。途中で失敗しても、次の回は必ず動かす(ここが止まると、画面が固まったままになる)"""
             if self._closed:
                 return
             try:
+                self._drain()
+            except Exception as e:  # noqa: BLE001
+                try:
+                    self.host.log(f"[プラグイン] 画面の更新で失敗しました: {type(e).__name__}: {e}")
+                except Exception:  # noqa: BLE001
+                    pass
+            finally:
+                if not self._closed:
+                    try:
+                        self._update_buttons()
+                        self.after(150, self._poll)
+                    except Exception:  # noqa: BLE001
+                        pass                             # 画面がもう無い
+
+        def _drain(self):
+            try:
                 while True:
                     kind, *rest = self._queue.get_nowait()
+                    if rest and isinstance(rest[0], int) and not isinstance(rest[0], bool) and kind not in ("status", "progress") \
+                            and (rest[0] >= len(self.paths) or not self.tree.exists(str(rest[0]))):
+                        continue                         # 一覧を空にしたあとに届いた、古い行の知らせ
                     if kind == "row":
                         index, result = rest
                         if result.get("tag"):
@@ -561,8 +609,6 @@ def _make_window_class(tk, ttk, messagebox, filedialog):
                         self.progress.configure(value=rest[0] * 100.0)
             except queue.Empty:
                 pass
-            self._update_buttons()
-            self.after(150, self._poll)
 
         def _close(self):
             if self._busy():

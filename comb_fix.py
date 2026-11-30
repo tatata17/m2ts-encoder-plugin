@@ -9,6 +9,10 @@ m2ts-encoder プラグイン: 縞(コーミング)を直す
 
 置き場所: 本体の「ツール」→「プラグインフォルダを開く」で開くフォルダ。置いたら本体を再起動します。
 元のファイルは変更しません。新しいファイル(名前の後ろに「_縞なし」)を作ります。
+
+本体の内部の関数を借りています: find_ffmpeg / find_ffprobe(ffmpeg の場所を探す)、encoder_video_args(映像エンコーダーの引数)、
+kill_process_tree(中止)、app._current_encoder()(設定のエンコーダー)、app.tree / app.row_data(本体の一覧で選んでいる行)。
+本体の更新のあとで動かなくなったら、まずここを疑ってください(借りられないときは、自前のやり方に切りかえます)。
 """
 import os
 import queue
@@ -25,7 +29,7 @@ except ImportError:  # 画面なしで、判定の部分だけを使うとき用
     tk = None
 
 PLUGIN_API_VERSION = 1
-PLUGIN_VERSION = "2026.11.30.1"
+PLUGIN_VERSION = "2026.12.01.1"
 
 MENU_LABEL = "縞(コーミング)を直す..."
 OUT_SUFFIX = "_縞なし"
@@ -218,8 +222,8 @@ def video_encoder_args(encoder: str, qp: int, mp4: bool):
 
 
 def build_command(ffmpeg: str, src: str, dst: str, kind: str, order: str, encoder: str, qp: int,
-                  with_subs: bool = True, trial=None, strong: bool = False, ntsc: bool = True):
-    """作りなおしの ffmpeg の引数。trial は (開始秒, 長さ秒) か None"""
+                  with_subs: bool = True, trial=None, strong: bool = False, ntsc: bool = True, audio_copy: bool = True):
+    """作りなおしの ffmpeg の引数。trial は (開始秒, 長さ秒) か None。audio_copy が False なら、音声を AAC にする"""
     mp4 = dst.lower().endswith((".mp4", ".m4v", ".mov"))
     cmd = [ffmpeg, "-hide_banner", "-nostdin", "-y", "-loglevel", "error", "-nostats", "-progress", "pipe:1"]
     if trial:
@@ -228,7 +232,8 @@ def build_command(ffmpeg: str, src: str, dst: str, kind: str, order: str, encode
     if with_subs and not mp4:
         cmd += ["-map", "0:s?", "-c:s", "copy"]
     cmd += ["-dn", "-vf", build_filter(kind, order, strong, ntsc)]
-    cmd += video_encoder_args(encoder, qp, mp4) + ["-pix_fmt", "yuv420p", "-c:a", "copy"]
+    cmd += video_encoder_args(encoder, qp, mp4) + ["-pix_fmt", "yuv420p"]
+    cmd += ["-c:a", "copy"] if audio_copy else ["-c:a", "aac", "-b:a", "192k"]
     if not mp4:
         cmd += ["-max_interleave_delta", "0"]
     return cmd + [dst]
@@ -329,13 +334,21 @@ def fix_one(ffmpeg: str, ffprobe, src: str, dst_wanted: str, mode: str, order: s
         dst_wanted = base + "_お試し" + ext
     dst = unique_path(dst_wanted, reserved)
     ok, msg = False, ""
-    for with_subs in (True, False):   # 字幕をコピーできない形式のときは、字幕なしでやりなおす
-        cmd = build_command(ffmpeg, src, dst, kind, order, encoder, qp, with_subs=with_subs, trial=span, strong=strong, ntsc=ntsc)
+    # 字幕や音声が、出力の入れ物にそのまま入らない形式のことがある。そのときは、字幕なし → 音声を AAC に変換 → その両方、の順でやりなおす
+    mp4_out = dst.lower().endswith((".mp4", ".m4v", ".mov"))
+    attempts = [(False, True), (False, False)] if mp4_out else [(True, True), (False, True), (True, False), (False, False)]
+    used = attempts[0]
+    for used in attempts:
+        with_subs, audio_copy = used
+        cmd = build_command(ffmpeg, src, dst, kind, order, encoder, qp, with_subs=with_subs, trial=span, strong=strong,
+                            ntsc=ntsc, audio_copy=audio_copy)
         ok, msg = run_ffmpeg(cmd, dst, job_duration, lambda p: on_status(f"{p}%"), set_proc, should_stop)
-        if ok or should_stop() or dst.lower().endswith(".mp4"):
+        if ok or should_stop():
             break
-        if with_subs:
-            notes.append("字幕は入れられませんでした")
+    if ok and not mp4_out and not used[0]:
+        notes.append("字幕は入れられませんでした")
+    if ok and not used[1]:
+        notes.append("音声は、そのままでは入らなかったので AAC に変換しました")
     if not ok:
         return False, msg
     head = f"→ {os.path.basename(dst)} / {KIND_LABEL.get(kind, kind)}{'(強め)' if strong and kind == 'ivtc' else ''}・{order.upper()}"

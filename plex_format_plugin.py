@@ -28,6 +28,10 @@ m2ts-encoder のプラグイン: PLEX で見やすいように、変換済みの
 使い方: 「ツール」→「プラグインフォルダを開く」で開くフォルダにこのファイルを置き、アプリを起動しなおします。
         「ツール」→「プラグイン」→「PLEX用に整形する...」から、整えたい動画を選びます(同じ名前の csv を一緒に置いておきます)。
         ドラッグ&ドロップで足すには、本体のツールの画面と同じく、tkinterdnd2 が必要です(pip install tkinterdnd2)。
+
+本体の内部の関数を借りています: find_ffmpeg / find_ffprobe(ffmpeg の場所を探す)、suggest_series_name / series_key / _is_genre_word(作品名の決め方)、
+sanitize_title_for_filename / series_folder_name(名前に使えない文字の置きかえ)。
+本体の更新のあとで動かなくなったら、まずここを疑ってください(借りられないときは、自前の探し方に切りかえます)。
 """
 import json
 import os
@@ -40,7 +44,7 @@ import threading
 import unicodedata
 
 PLUGIN_API_VERSION = 1
-PLUGIN_VERSION = "2026.12.01.2"
+PLUGIN_VERSION = "2026.12.01.3"
 
 MENU_LABEL = "PLEX用に整形する..."
 TEMP_SUFFIX = ".plexfmt"                       # 作りかけのファイルに付ける印(名前.plexfmt.mp4)
@@ -883,6 +887,11 @@ def _make_window_class(tk, ttk, messagebox, filedialog):
                 return
             self.paths, self.plans, self.done = [], [], set()
             self.tree.delete(*self.tree.get_children())
+            try:
+                while True:
+                    self._queue.get_nowait()             # 前の処理の、まだ画面に出していない知らせは捨てる
+            except queue.Empty:
+                pass
             self.progress.configure(value=0)
             self._update_buttons()
 
@@ -988,8 +997,11 @@ def _make_window_class(tk, ttk, messagebox, filedialog):
                     self._queue.put(("done", index, "整えました" + note))
                     log(f"完了: {target}" + (f"(元のファイル: {backup})" if backup else ""))
                 except FormatError as e:
-                    failed += 1
-                    self._queue.put(("row", index, "整えられませんでした: " + str(e), "ng"))
+                    if self._stop:                     # 中止は、失敗に数えない(行は「まだ」の扱いに戻す)
+                        self._queue.put(("row", index, "中止しました", ""))
+                    else:
+                        failed += 1
+                        self._queue.put(("row", index, "整えられませんでした: " + str(e), "ng"))
                     log(f"{name}: {e}")
                 except Exception as e:  # noqa: BLE001
                     failed += 1
@@ -1022,11 +1034,31 @@ def _make_window_class(tk, ttk, messagebox, filedialog):
                         pass
 
         def _poll(self):
+            """裏の処理からの知らせを、画面に出す。途中で失敗しても、次の回は必ず動かす(ここが止まると、画面が固まったままになる)"""
             if self._closed:
                 return
             try:
+                self._drain()
+            except Exception as e:  # noqa: BLE001
+                try:
+                    self.host.log(f"[プラグイン] 画面の更新で失敗しました: {type(e).__name__}: {e}")
+                except Exception:  # noqa: BLE001
+                    pass
+            finally:
+                if not self._closed:
+                    try:
+                        self._update_buttons()
+                        self.after(150, self._poll)
+                    except Exception:  # noqa: BLE001
+                        pass                             # 画面がもう無い
+
+        def _drain(self):
+            try:
                 while True:
                     kind, *rest = self._queue.get_nowait()
+                    if rest and isinstance(rest[0], int) and not isinstance(rest[0], bool) and kind not in ("status", "progress") \
+                            and (rest[0] >= len(self.paths) or not self.tree.exists(str(rest[0]))):
+                        continue                         # 一覧を空にしたあとに届いた、古い行の知らせ
                     if kind in ("row", "done"):
                         index, text = rest[0], rest[1]
                         tag = "ok" if kind == "done" else rest[2]
@@ -1044,8 +1076,6 @@ def _make_window_class(tk, ttk, messagebox, filedialog):
                         self.progress.configure(value=rest[0] * 100.0)
             except queue.Empty:
                 pass
-            self._update_buttons()
-            self.after(150, self._poll)
 
         def _close(self):
             if self._busy():
