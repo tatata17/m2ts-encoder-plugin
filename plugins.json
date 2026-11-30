@@ -3,9 +3,9 @@
     {
       "file": "plex_format_plugin.py",
       "title": "PLEX用に整形する",
-      "version": "2026.12.01.1",
-      "sha256": "d1da70ab7312084d849bec45dbd886689b03b97a971bc49873a014e8e72bca68",
-      "notes": "説明の見出し(【解説】など)の前で改行できるようにしました"
+      "version": "2026.12.01.2",
+      "sha256": "c0b902e08ca18799352d3c0e788b0af99c8608cbf6ac6e8e4ca16d75940244af",
+      "notes": "ファイルを足したときに画面が止まらないようにしました。説明文をタイトルと取りちがえる場合があるのを直しました"
     },
     {
       "file": "mono_bilingual_fix_plugin.py",
@@ -24,9 +24,9 @@
     {
       "file": "audio_balance_fix_plugin.py",
       "title": "左右の音量差を直す",
-      "version": "2026.12.01.1",
-      "sha256": "2a8d440c1b8f5d8685bbcee65a267df65de031e9d3e89281fdba24bf98c449c9",
-      "notes": "最初の版です"
+      "version": "2026.12.01.2",
+      "sha256": "f205c2b8dbeaf3d8f12712cd6da90bd9afc7658b8923e51e685ad4127979a6d1",
+      "notes": "ts などから mp4 を作るときに、字幕が原因で失敗するのを直しました"
     },
     {
       "file": "interleave_fix_plugin.py",

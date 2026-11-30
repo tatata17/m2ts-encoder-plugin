@@ -30,7 +30,7 @@ import sys
 import threading
 
 PLUGIN_API_VERSION = 1
-PLUGIN_VERSION = "2026.12.01.1"
+PLUGIN_VERSION = "2026.12.01.2"
 
 MENU_LABEL = "左右の音量差を直す..."
 WINDOW_TITLE = "左右の音量差を直す"
@@ -140,8 +140,10 @@ def build_command(ffmpeg, src, dst, side, gain):
              + "join=inputs=2:channel_layout=stereo[bal];[bal]alimiter=limit=0.89:attack=5:release=50[afix]")
     cmd = [ffmpeg, "-hide_banner", "-nostdin", "-y", "-loglevel", "error", "-nostats", "-progress", "pipe:1",
            "-fflags", "+discardcorrupt", "-i", src, "-filter_complex", graph,
-           "-map", "0:v", "-map", "[afix]", "-map", "0:a:0", "-map", "0:s?",
-           "-c", "copy", "-c:a:0", "aac", "-b:a:0", "192k", "-c:a:1", "copy",
+           "-map", "0:v", "-map", "[afix]", "-map", "0:a:0"]
+    if os.path.splitext(src)[1].lower() == os.path.splitext(dst)[1].lower():
+        cmd += ["-map", "0:s?"]                  # 字幕は、入れ物が同じ(mkv→mkv / mp4→mp4)ときだけ写す。ts などの字幕は、mp4 に入らない
+    cmd += ["-c", "copy", "-c:a:0", "aac", "-b:a:0", "192k", "-c:a:1", "copy",
            "-metadata:s:a:0", "language=jpn", "-metadata:s:a:1", "language=jpn",
            "-metadata:s:a:0", "title=左右をそろえた音声", "-metadata:s:a:1", "title=元の音声",
            "-disposition:a:0", "default", "-disposition:a:1", "0"]

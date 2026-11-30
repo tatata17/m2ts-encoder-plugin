@@ -40,7 +40,7 @@ import threading
 import unicodedata
 
 PLUGIN_API_VERSION = 1
-PLUGIN_VERSION = "2026.12.01.1"
+PLUGIN_VERSION = "2026.12.01.2"
 
 MENU_LABEL = "PLEX用に整形する..."
 TEMP_SUFFIX = ".plexfmt"                       # 作りかけのファイルに付ける印(名前.plexfmt.mp4)
@@ -55,7 +55,8 @@ SETTING_FOLDER_MODE, SETTING_PER_SEASON = "plex_format_folder_mode", "plex_forma
 SETTING_EP_SUMMARY, SETTING_SHOW_SUMMARY = "plex_format_episode_summary", "plex_format_show_summary"
 SETTING_MP4_SUMMARY = "plex_format_mp4_summary"
 SETTING_BREAK_HEADINGS = "plex_format_break_headings"
-_CONTENT_IS_TITLE = re.compile(r"\s*(?:[#＃♯]\s*[0-9０-９]+|第\s*[0-9０-９]+\s*[話回]|「)")
+_CONTENT_IS_TITLE = re.compile(r"\s*(?:[#＃♯]\s*[0-9０-９]+|第\s*[0-9０-９]+\s*[話回])")
+CONTENT_TITLE_MAX = 120                         # 「番組内容」の欄をタイトルとみなすのは、この文字数まで(長い文は、説明)
 _NO_WINDOW = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
 _FORBIDDEN = {"\\": "＼", "/": "／", ":": "：", "*": "＊", "?": "？", '"': "”", "<": "＜", ">": "＞", "|": "｜"}
 _DATE_TAIL = re.compile(r"[,，_\-\s]*(\d{8})(?:\([^()]*\))*$")
@@ -103,11 +104,15 @@ def read_csv_info(csv_path):
 def title_and_description(csv_info):
     """
     タイトルと説明を、csv の書き方に合わせて決める。
-      「番組内容」の欄が、話数やカギ括弧で始まる(#1「サブタイトル」)→ それがタイトル。説明は「内容の詳細」
+      「番組内容」の欄が、話数で始まる短い1行(#1「サブタイトル」)か、「サブタイトル」だけ → それがタイトル。説明は「内容の詳細」
       それ以外 → タイトルは番組名。説明は「番組内容」(+「内容の詳細」)
     """
     content, detail = csv_info["content"].strip(), csv_info["detail"].strip()
-    if content and _CONTENT_IS_TITLE.match(content):
+    # 話数で始まる短い1行(#1「…」/ 第1話 …)か、全体が「…」で囲まれた短い1行のときだけ、サブタイトルとみなす。
+    # 「〜」で始まるだけの、ふつうの説明文を、タイトルにしてしまわないように
+    one_line = bool(content) and "\n" not in content and len(content) <= CONTENT_TITLE_MAX
+    bracketed = content.startswith("「") and content.endswith("」") and content.count("「") == 1
+    if one_line and (_CONTENT_IS_TITLE.match(content) or bracketed):
         return content, detail
     return csv_info["program"], (content + (("\n" + detail) if detail and detail != content else "")).strip()
 
@@ -153,6 +158,12 @@ def show_name(program, folder, app_module):
     suggest = getattr(app_module, "suggest_series_name", None)
     key = getattr(app_module, "series_key", None)
     parent = os.path.basename(os.path.normpath(folder)) if folder else ""
+    genre = getattr(app_module, "_is_genre_word", None)
+    try:
+        if callable(genre) and genre(parent):          # 「アニメ」「映画」のような分類のフォルダは、作品名にしない
+            parent = ""
+    except Exception:  # noqa: BLE001
+        pass
     if callable(key) and parent:
         try:
             if key(parent) and key(program).startswith(key(parent)) and len(key(parent)) >= 2:
@@ -832,25 +843,40 @@ def _make_window_class(tk, ttk, messagebox, filedialog):
                                      parent=self)
                 return
             files, ignored = expand_dropped_paths(paths)
-            added = 0
+            new = []
             for path in files:
                 if path in self.paths:
                     continue
                 index = len(self.paths)
                 self.paths.append(path)
+                self.plans.append(None)
+                self.tree.insert("", tk.END, iid=str(index), values=self._row_values(index, "調べています..."))
+                new.append(index)
+            if new or ignored:
+                self.status_var.set(f"{len(new)} 本を足しました。中身を調べています..."
+                                    + (f"(mp4 / mkv / ts ではない {ignored} 個は足していません)" if ignored else ""))
+            if new:
+                # 中身を調べるのは時間がかかる(NAS の上のファイルだと特に)ので、画面を止めずに、別のところで行う
+                self._stop = False
+                self._worker = threading.Thread(target=self._probe_worker, args=(new, ffprobe), daemon=True)
+                self._worker.start()
+            self._update_buttons()
+
+        def _probe_worker(self, indexes, ffprobe):
+            for index in indexes:
+                if self._stop:
+                    self._queue.put(("plan", index, None, "調べるのを中止しました", "ng"))
+                    continue
                 try:
-                    plan = make_plan(path, ffprobe, self.app_module)
-                    self.plans.append(plan)
+                    plan = make_plan(self.paths[index], ffprobe, self.app_module)
                     state, tag = ("まだ整えていません", "") if plan["source"] == "csv" \
                         else ("csv が無いので、ファイル名から決めました", "warn")
+                    self._queue.put(("plan", index, plan, state, tag))
                 except FormatError as e:
-                    self.plans.append(None)
-                    state, tag = "整えられません: " + str(e), "ng"
-                self.tree.insert("", tk.END, iid=str(index), values=self._row_values(index, state), tags=((tag,) if tag else ()))
-                added += 1
-            if added or ignored:
-                self.status_var.set(f"{added} 本を足しました" + (f"(mp4 / mkv / ts ではない {ignored} 個は足していません)" if ignored else ""))
-            self._update_buttons()
+                    self._queue.put(("plan", index, None, "整えられません: " + str(e), "ng"))
+                except Exception as e:  # noqa: BLE001
+                    self._queue.put(("plan", index, None, f"整えられません: {type(e).__name__}: {e}", "ng"))
+            self._queue.put(("status", "調べ終わりました。行をダブルクリックすると、作品名・話数・言語を直せます。"))
 
         def _clear(self):
             if self._busy():
@@ -876,7 +902,9 @@ def _make_window_class(tk, ttk, messagebox, filedialog):
             first.update(dialog.result)
             for index in selected[1:]:                 # まとめて選んだときは、作品名とシーズンだけを同じにする
                 self.plans[index]["show"] = dialog.result["show"]
-                self.plans[index]["season"] = dialog.result["season"]
+                if self.plans[index]["season"] != dialog.result["season"]:
+                    self.plans[index]["season"] = dialog.result["season"]
+                    self.plans[index]["manual"] = True     # 手で決めたシーズンは、「何話ごと」の区切りで動かさない
             for index in selected:
                 self.done.discard(index)
                 self.tree.item(str(index), values=self._row_values(index, "直しました(まだ整えていません)"), tags=())
@@ -1006,6 +1034,10 @@ def _make_window_class(tk, ttk, messagebox, filedialog):
                             self.done.add(index)
                         self.tree.item(str(index), values=self._row_values(index, text), tags=((tag,) if tag else ()))
                         self.tree.see(str(index))
+                    elif kind == "plan":
+                        index, plan, text, tag = rest
+                        self.plans[index] = plan
+                        self.tree.item(str(index), values=self._row_values(index, text), tags=((tag,) if tag else ()))
                     elif kind == "status":
                         self.status_var.set(rest[0])
                     elif kind == "progress":
@@ -1017,7 +1049,7 @@ def _make_window_class(tk, ttk, messagebox, filedialog):
 
         def _close(self):
             if self._busy():
-                if not messagebox.askyesno("確認", "整えている途中です。中止して閉じますか?\n(途中のファイルは、元のまま残ります)",
+                if not messagebox.askyesno("確認", "処理の途中です。中止して閉じますか?\n(途中のファイルは、元のまま残ります)",
                                            parent=self):
                     return
                 self._request_stop()
