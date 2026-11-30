@@ -1,0 +1,32 @@
+{
+  "plugins": [
+    {
+      "file": "plugin_updater.py",
+      "title": "プラグインを更新する",
+      "version": "2026.11.30.1",
+      "sha256": "5b7709016dacd28d0cbffdd1443dfacfd8505cc9ab619fff37430a70c5a42b7f",
+      "notes": "最初の版です"
+    },
+    {
+      "file": "plex_format_plugin.py",
+      "title": "PLEX用に整形する",
+      "version": "2026.11.30.1",
+      "sha256": "f6a548fcb4b4e92b7e1016c3b4c63c0b1b9ce781adddc9d205289c58a1587429",
+      "notes": "mp4 / mkv / ts の整形、.summary、ファイル名とフォルダの選び分け"
+    },
+    {
+      "file": "mono_bilingual_fix_plugin.py",
+      "title": "モノラル二か国語に直す",
+      "version": "2026.11.30.1",
+      "sha256": "364f25dfff68ddeed798621292b0553d23b22ff5b1115924c8e75190881b16f5",
+      "notes": "ドラッグ&ドロップに対応"
+    },
+    {
+      "file": "comb_fix.py",
+      "title": "縞(コーミング)を直す",
+      "version": "2026.11.30.1",
+      "sha256": "214e3173d192e872e00acf514e79456bef5386f3d01532805747ff3669ba680d",
+      "notes": "更新の一覧に載せました(中身は同じです)"
+    }
+  ]
+}

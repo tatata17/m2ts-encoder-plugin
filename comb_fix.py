@@ -25,6 +25,7 @@ except ImportError:  # 画面なしで、判定の部分だけを使うとき用
     tk = None
 
 PLUGIN_API_VERSION = 1
+PLUGIN_VERSION = "2026.11.30.1"
 
 MENU_LABEL = "縞(コーミング)を直す..."
 OUT_SUFFIX = "_縞なし"

@@ -40,6 +40,7 @@ import threading
 import unicodedata
 
 PLUGIN_API_VERSION = 1
+PLUGIN_VERSION = "2026.11.30.1"
 
 MENU_LABEL = "PLEX用に整形する..."
 TEMP_SUFFIX = ".plexfmt"                       # 作りかけのファイルに付ける印(名前.plexfmt.mp4)

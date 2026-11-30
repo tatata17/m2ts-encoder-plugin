@@ -27,6 +27,7 @@ import sys
 import threading
 
 PLUGIN_API_VERSION = 1
+PLUGIN_VERSION = "2026.11.30.1"
 
 MENU_LABEL = "モノラル二か国語に直す..."
 TITLE_MAIN, TITLE_SUB, TITLE_BOTH = "主音声", "副音声", "主/副"     # 本体の「モノラル二か国語」と同じ名前
