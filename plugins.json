@@ -1,13 +1,6 @@
 {
   "plugins": [
     {
-      "file": "plugin_updater.py",
-      "title": "プラグインを更新する",
-      "version": "2026.11.30.1",
-      "sha256": "5b7709016dacd28d0cbffdd1443dfacfd8505cc9ab619fff37430a70c5a42b7f",
-      "notes": "最初の版です"
-    },
-    {
       "file": "plex_format_plugin.py",
       "title": "PLEX用に整形する",
       "version": "2026.11.30.1",

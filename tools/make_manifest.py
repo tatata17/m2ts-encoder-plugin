@@ -18,7 +18,6 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 MANIFEST = ROOT / "plugins.json"
 PLUGINS = [                                    # (ファイル, 一覧に出す名前)
-    ("plugin_updater.py", "プラグインを更新する"),
     ("plex_format_plugin.py", "PLEX用に整形する"),
     ("mono_bilingual_fix_plugin.py", "モノラル二か国語に直す"),
     ("comb_fix.py", "縞(コーミング)を直す"),
