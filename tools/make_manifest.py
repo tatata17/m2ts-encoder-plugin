@@ -21,6 +21,9 @@ PLUGINS = [                                    # (ファイル, 一覧に出す�
     ("plex_format_plugin.py", "PLEX用に整形する"),
     ("mono_bilingual_fix_plugin.py", "モノラル二か国語に直す"),
     ("comb_fix.py", "縞(コーミング)を直す"),
+    ("audio_balance_fix_plugin.py", "左右の音量差を直す"),
+    ("interleave_fix_plugin.py", "音声の並びを直す"),
+    ("ts_drop_check_plugin.py", "録画の傷を調べる"),
 ]
 VERSION_LINE = re.compile(r'^PLUGIN_VERSION\s*=\s*["\']([0-9][0-9.]*)["\']', re.MULTILINE)
 

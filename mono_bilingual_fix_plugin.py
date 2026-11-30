@@ -15,7 +15,7 @@ m2ts-encoder のプラグイン: モノラル二か国語を、まちがえて�
 ・元の録画(m2ts / ts)は使いません。もう消してしまっていても直せます。
 
 使い方: 「ツール」→「プラグインフォルダを開く」で開くフォルダにこのファイルを置き、アプリを起動しなおします。
-        「ツール」→「モノラル二か国語に直す...」から、直したい mkv / mp4 を選びます。
+        「ツール」→「プラグイン」→「モノラル二か国語に直す...」から、直したい mkv / mp4 を選びます。
         ドラッグ&ドロップで足すには、本体のツールの画面と同じく、tkinterdnd2 が必要です(pip install tkinterdnd2)。
 """
 import json
@@ -27,7 +27,7 @@ import sys
 import threading
 
 PLUGIN_API_VERSION = 1
-PLUGIN_VERSION = "2026.11.30.1"
+PLUGIN_VERSION = "2026.12.01.1"
 
 MENU_LABEL = "モノラル二か国語に直す..."
 TITLE_MAIN, TITLE_SUB, TITLE_BOTH = "主音声", "副音声", "主/副"     # 本体の「モノラル二か国語」と同じ名前

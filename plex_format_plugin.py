@@ -26,7 +26,7 @@ m2ts-encoder のプラグイン: PLEX で見やすいように、変換済みの
 作品名・シーズン・話数・タイトル・音声の言語は、一覧の行をダブルクリックすると直せます。
 
 使い方: 「ツール」→「プラグインフォルダを開く」で開くフォルダにこのファイルを置き、アプリを起動しなおします。
-        「ツール」→「PLEX用に整形する...」から、整えたい動画を選びます(同じ名前の csv を一緒に置いておきます)。
+        「ツール」→「プラグイン」→「PLEX用に整形する...」から、整えたい動画を選びます(同じ名前の csv を一緒に置いておきます)。
         ドラッグ&ドロップで足すには、本体のツールの画面と同じく、tkinterdnd2 が必要です(pip install tkinterdnd2)。
 """
 import json
@@ -40,7 +40,7 @@ import threading
 import unicodedata
 
 PLUGIN_API_VERSION = 1
-PLUGIN_VERSION = "2026.11.30.1"
+PLUGIN_VERSION = "2026.12.01.1"
 
 MENU_LABEL = "PLEX用に整形する..."
 TEMP_SUFFIX = ".plexfmt"                       # 作りかけのファイルに付ける印(名前.plexfmt.mp4)
@@ -54,6 +54,7 @@ SETTING_DEST, SETTING_NAME_MODE = "plex_format_dest", "plex_format_name_mode"
 SETTING_FOLDER_MODE, SETTING_PER_SEASON = "plex_format_folder_mode", "plex_format_per_season"
 SETTING_EP_SUMMARY, SETTING_SHOW_SUMMARY = "plex_format_episode_summary", "plex_format_show_summary"
 SETTING_MP4_SUMMARY = "plex_format_mp4_summary"
+SETTING_BREAK_HEADINGS = "plex_format_break_headings"
 _CONTENT_IS_TITLE = re.compile(r"\s*(?:[#＃♯]\s*[0-9０-９]+|第\s*[0-9０-９]+\s*[話回]|「)")
 _NO_WINDOW = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
 _FORBIDDEN = {"\\": "＼", "/": "／", ":": "：", "*": "＊", "?": "？", '"': "”", "<": "＜", ">": "＞", "|": "｜"}
@@ -109,6 +110,18 @@ def title_and_description(csv_info):
     if content and _CONTENT_IS_TITLE.match(content):
         return content, detail
     return csv_info["program"], (content + (("\n" + detail) if detail and detail != content else "")).strip()
+
+
+def arrange_description(text, break_headings):
+    """
+    説明(あらすじ)の見た目を整える。break_headings が True なら、見出し(【解説】【監督】【出演】…)の前で改行する。
+    放送の番組情報は、もとは見出しごとに改行されているが、csv にするときに1行につながってしまう。
+    """
+    text = (text or "").strip()
+    if not break_headings:
+        return text
+    text = re.sub(r"[ \t\u3000]*(?<!\n)【(?!声】)", "\n【", text)     # 【声】は、役の名前のすぐ後ろに付くので、切らない
+    return re.sub(r"\n{2,}", "\n", text).strip()
 
 
 def iso_date(text):
@@ -254,6 +267,7 @@ def make_plan(path, ffprobe, app_module=None):
         "path": path, "info": info, "source": source,
         "title": title, "show": show_name(program, os.path.dirname(path), app_module),
         "season": 1, "episode": episode, "date": date, "description": description,
+        "description_raw": description,            # csv から読んだままの説明(「見出しの前で改行」は、整形のときに当てる)
         "manual": False,                           # 画面で話数を直したら True(シーズンの区切りを当てなおさない)
         "languages": audio_languages(audio),
     }
@@ -621,7 +635,7 @@ def _make_window_class(tk, ttk, messagebox, filedialog):
             self.host = host
             self.app_module = app_module
             self.title("PLEX用に整形する")
-            self.geometry("1220x700")
+            self.geometry("1220x730")
             self.minsize(980, 520)
             self._queue = queue.Queue()
             self._worker = None                    # 本体は、閉じるときにこの2つ(_worker / _request_stop)を見る
@@ -640,6 +654,7 @@ def _make_window_class(tk, ttk, messagebox, filedialog):
             self.ep_summary_var = tk.BooleanVar(value=bool(host.settings.get(SETTING_EP_SUMMARY, True)))
             self.show_summary_var = tk.BooleanVar(value=bool(host.settings.get(SETTING_SHOW_SUMMARY, True)))
             self.mp4_summary_var = tk.BooleanVar(value=bool(host.settings.get(SETTING_MP4_SUMMARY, False)))
+            self.break_var = tk.BooleanVar(value=bool(host.settings.get(SETTING_BREAK_HEADINGS, False)))
             self.status_var = tk.StringVar(value="整えたい mp4 / mkv / ts を「ファイルを選ぶ」から選んでください(同じ名前の csv から番組情報を読みます)。")
             self.hint_var = tk.StringVar(value="")
 
@@ -682,6 +697,11 @@ def _make_window_class(tk, ttk, messagebox, filedialog):
                             variable=self.mp4_summary_var).pack(side=tk.LEFT, padx=(12, 0))
             ttk.Checkbutton(extras, text="作品のあらすじを作る(説明が全話おなじ文のとき)",
                             variable=self.show_summary_var).pack(side=tk.LEFT, padx=(12, 0))
+            texts = ttk.Frame(self, padding=(10, 2))
+            texts.pack(fill=tk.X)
+            ttk.Label(texts, text="説明の文:").pack(side=tk.LEFT)
+            ttk.Checkbutton(texts, text="見出し(【解説】【監督】【出演】など)の前で改行する(埋めこむ説明と .summary の両方)",
+                            variable=self.break_var).pack(side=tk.LEFT, padx=(8, 0))
             self.dest_var.trace_add("write", lambda *a: self._refresh_rows())
             self.per_season_var.trace_add("write", lambda *a: self._refresh_rows())
 
@@ -886,7 +906,8 @@ def _make_window_class(tk, ttk, messagebox, filedialog):
                 return
             options = {"dest": dest, "mode": mode, "folder_mode": self.folder_var.get(), "per_season": self._per_season(),
                        "episode_summary": bool(self.ep_summary_var.get()), "show_summary": bool(self.show_summary_var.get()),
-                       "summary_for_mp4": bool(self.mp4_summary_var.get())}
+                       "summary_for_mp4": bool(self.mp4_summary_var.get()),
+                       "break_headings": bool(self.break_var.get())}
             self.host.settings[SETTING_DEST] = dest
             self.host.settings[SETTING_NAME_MODE] = mode
             self.host.settings[SETTING_FOLDER_MODE] = options["folder_mode"]
@@ -894,6 +915,10 @@ def _make_window_class(tk, ttk, messagebox, filedialog):
             self.host.settings[SETTING_EP_SUMMARY] = options["episode_summary"]
             self.host.settings[SETTING_SHOW_SUMMARY] = options["show_summary"]
             self.host.settings[SETTING_MP4_SUMMARY] = options["summary_for_mp4"]
+            self.host.settings[SETTING_BREAK_HEADINGS] = options["break_headings"]
+            for index in todo:                         # 説明の整えかたを、今回の設定で決める
+                plan = self.plans[index]
+                plan["description"] = arrange_description(plan.get("description_raw", plan["description"]), options["break_headings"])
             try:
                 self.host.save_settings()
             except Exception:  # noqa: BLE001
