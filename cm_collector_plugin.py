@@ -61,7 +61,7 @@ import tempfile
 import threading
 
 PLUGIN_API_VERSION = 1
-PLUGIN_VERSION = "2026.12.01.8"
+PLUGIN_VERSION = "2026.12.01.9"
 
 MENU_LABEL = "CMを収集する..."
 LOG_PREFIX = "[CM収集] "
@@ -83,7 +83,7 @@ SEGMENT_MAX_SEC = 65.0       # 1本の CM として見る、いちばん長い�
 BLOCK_MIN_SEGMENTS = 2       # この本数より少ないつながりは、ブロックにしない
 BLOCK_MIN_SEC = 25.0         # これより短いつながりも、ブロックにしない
 SAME_AIRING_SEC = 2.0        # 同じ録画の、この秒数より近い所は「同じ1回の放送」とみなす(回数を2重に数えない)
-LOGO_W, LOGO_H = 80, 45      # 右上のすみ(横 1/4 × 縦 1/5)を、この大きさに縮めて、1秒に1枚ずつ見る
+LOGO_W, LOGO_H = 96, 40      # 右上のすみ(横 1/3 × 縦 1/4)を、この大きさに縮めて、1秒に1枚ずつ見る
 LOGO_EDGE_MIN = 16           # 「いつも同じ所にある線」とみなす、線の強さの下限(0〜255)
 LOGO_MIN_PIXELS = 12         # ロゴの線が、これより少ない点しか無ければ、ロゴは無いものとする
 LOGO_MIN_SEC = 8.0           # ロゴが消えている時間が、これより短いものは数えない
@@ -212,7 +212,7 @@ def detect(ffmpeg, path, duration, progress=lambda f: None, should_stop=lambda: 
     戻り値: (途切れの一覧, カットの一覧, すみの絵の一覧)
     """
     graph = (f"[0:v:0]split=2[v1][v2];[v1]scale=160:90,select='gt(scene,{SCENE_MIN})',metadata=print[v];"
-             f"[v2]fps=1,crop=iw/4:ih/5:iw*3/4:0,scale={LOGO_W}:{LOGO_H}:flags=area,format=gray,sobel[l];"
+             f"[v2]fps=1,crop=iw/3:ih/4:iw*2/3:0,scale={LOGO_W}:{LOGO_H}:flags=area,format=gray,sobel[l];"
              f"[0:a:0]silencedetect=noise={SILENCE_DB}dB:d={SILENCE_MIN_SEC}[a]")
     cmd = [ffmpeg, "-hide_banner", "-nostdin", "-nostats", "-progress", "pipe:2", "-fflags", "+discardcorrupt",
            "-i", path, "-filter_complex", graph, "-map", "[v]", "-f", "null", "-", "-map", "[a]", "-f", "null", "-",
@@ -258,7 +258,8 @@ def detect(ffmpeg, path, duration, progress=lambda f: None, should_stop=lambda: 
 def logo_absent(corners):
     """
     右上のすみの絵(1秒に1枚)から、「局のロゴが出ていない所」を探す。CM の間は、ふつうロゴが消えるので、手がかりになる。
-    しくみ: 録画ぜんたいで平均すると、動く絵の線は薄まり、いつも同じ所にあるロゴの線だけが残る。その線が、1枚ごとにあるかどうかを見る。
+    しくみ: 録画ぜんたいで平均すると、動く絵の線は薄まり、いつも同じ所にあるロゴの線だけが残る。その線の形が、1枚ごとにあるかどうかを見る。
+    ロゴの形・大きさ・場所は、録画ごとに、その録画から覚える(右上の 横 1/3 × 縦 1/4 の中なら、どこにあってもよい)。
     戻り値: [(始まり, 終わり)…](秒)。ロゴが見分けられないとき(ロゴの無い局・ずっと出ている・ずっと無い)は None
     """
     count, size = len(corners), LOGO_W * LOGO_H
@@ -271,17 +272,42 @@ def logo_absent(corners):
     floor = max(LOGO_EDGE_MIN, sorted(mean)[size // 2] * 3)
     strongest = sorted(range(size), key=mean.__getitem__, reverse=True)[:size * 4 // 100]
     mask = [i for i in strongest if mean[i] >= floor]
+    # 画面の端から端まで続く線(上下の黒い帯のふちなど)は、ロゴではないので外す
+    per_row, per_col = [0] * LOGO_H, [0] * LOGO_W
+    for i in mask:
+        per_row[i // LOGO_W] += 1
+        per_col[i % LOGO_W] += 1
+    mask = [i for i in mask if per_row[i // LOGO_W] < LOGO_W * 0.5 and per_col[i % LOGO_W] < LOGO_H * 0.6]
     if len(mask) < LOGO_MIN_PIXELS:
         return None
-    scores = [sum(frame[i] for i in mask) / len(mask) for frame in corners]
+    # ロゴのまわり(少し広め)で、「平均の線の形」と「1枚ごとの線の形」が、どれだけ似ているか(相関)を見る。
+    # 半透明のロゴは、うしろの絵によって線の強さが変わるが、形は変わらない。うしろの絵がにぎやかでも、形が似ていなければ低くなる。
+    rows, cols = [i // LOGO_W for i in mask], [i % LOGO_W for i in mask]
+    box = [r * LOGO_W + c for r in range(max(0, min(rows) - 2), min(LOGO_H, max(rows) + 3))
+           for c in range(max(0, min(cols) - 2), min(LOGO_W, max(cols) + 3))]
+    shape = [mean[i] for i in box]
+    centre = sum(shape) / len(shape)
+    shape = [v - centre for v in shape]
+    shape_size = sum(v * v for v in shape) ** 0.5
+    if shape_size <= 0:
+        return None
+    scores = []
+    for frame in corners:
+        values = [frame[i] for i in box]
+        middle = sum(values) / len(values)
+        size = sum((v - middle) ** 2 for v in values) ** 0.5
+        if size < len(box) ** 0.5:                       # ほぼ真っ平ら(線が無い)
+            scores.append(0.0)
+        else:
+            scores.append(max(0.0, sum((v - middle) * t for v, t in zip(values, shape)) / (size * shape_size)))
     smooth = [sorted(scores[max(0, i - 2):i + 3])[len(scores[max(0, i - 2):i + 3]) // 2] for i in range(count)]
     # 2つの山(ロゴあり / なし)に分ける境(大津の方法)
-    histogram = [0] * 256
+    histogram = [0] * 101
     for value in smooth:
-        histogram[min(255, int(value))] += 1
+        histogram[int(value * 100)] += 1
     all_sum = sum(i * h for i, h in enumerate(histogram))
-    best, threshold, below, below_sum = -1.0, 0, 0, 0
-    for i in range(256):
+    best, threshold, below, below_sum = -1.0, 0.0, 0, 0
+    for i in range(101):
         below += histogram[i]
         below_sum += i * histogram[i]
         if below == 0 or below == count:
@@ -289,10 +315,10 @@ def logo_absent(corners):
         gap = below_sum / below - (all_sum - below_sum) / (count - below)
         spread = below * (count - below) * gap * gap
         if spread > best:
-            best, threshold = spread, i + 1
+            best, threshold = spread, (i + 1) / 100
     low = [v for v in smooth if v < threshold]
     high = [v for v in smooth if v >= threshold]
-    if len(low) < count * 0.02 or len(high) < count * 0.3 or sum(low) / len(low) > 0.5 * sum(high) / len(high):
+    if len(low) < count * 0.02 or len(high) < count * 0.3 or sum(high) / len(high) - sum(low) / len(low) < 0.2:
         return None                                      # 2つの山に、はっきり分かれない
     runs, start = [], None
     for i, value in enumerate(smooth + [threshold]):
@@ -388,8 +414,8 @@ def find_blocks(candidates, absent=None):
             continue
         if any(a < block["end"] and block["start"] < b for block in blocks):
             continue
-        head = min((t for t in times if abs(t - a) <= 3.0), key=lambda t: abs(t - a), default=None)
-        tail = min((t for t in times if abs(t - b) <= 3.0), key=lambda t: abs(t - b), default=None)
+        head = min((t for t in times if abs(t - a) <= 6.0), key=lambda t: abs(t - a), default=None)
+        tail = min((t for t in times if abs(t - b) <= 6.0), key=lambda t: abs(t - b), default=None)
         if head is None or tail is None or tail - head < LOGO_BLOCK_SEC[0]:
             continue                                     # 両端に、音の途切れ(境目の候補)が無い所は、暗い場面などかもしれない
         bounds = [round(t, 3) for t in times if head <= t <= tail]
