@@ -33,7 +33,7 @@ m2ts-encoder のプラグイン: CM を収集する
 境目を直す画面でできること:
   境目をドラッグで動かす(近くの絵の切りかわりに吸いつく)/ ダブルクリックで足す・消す /
   一覧で Ctrl・Shift を押しながら選んだ CM を1本につなげる / 「ここから5秒・10秒・15秒・30秒」で次の境目を置く /
-  境目の直前・直後の絵を見る / 境目の前後2秒の音を聞く / CM ごとに「収集する・しない」を切りかえる。
+  境目の直前・直後の絵を見る / 境目の前後3秒や、選んだ CM を、絵と音で再生する(確かめる用の、小さく・コマ数の少ない再生) / CM ごとに「収集する・しない」を切りかえる。
   このとき見せる絵と音は、Windows の一時フォルダに作り、画面を閉じるときに消します(録画のあるフォルダには、何も作りません)。
   「一時フォルダを開く」で、その場所を開けます。
 
@@ -65,9 +65,10 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 
 PLUGIN_API_VERSION = 1
-PLUGIN_VERSION = "2026.12.01.11"
+PLUGIN_VERSION = "2026.12.02.1"
 
 MENU_LABEL = "CMを収集する..."
 LOG_PREFIX = "[CM収集] "
@@ -102,6 +103,9 @@ JOIN_GAP_LOGO_SEC = 45.0     # 間にロゴが出ていない(番組ではない
 SOFT_HOPS_MAX = 1            # 音の途切れが無い候補(強いカットだけ)を、つづけて境目にしてよい回数
 SNAP_SEC = 0.5               # 境目を動かすとき、この秒数より近くにカットがあれば、そこに吸いつける
 QUICK_LENGTHS = (5, 10, 15, 30)
+PLAY_FPS = 12                # 境目を直す画面で再生するときの、1秒あたりのコマ数(確かめるだけなので、少なめ)
+PLAY_WIDTH = 320             # そのときの絵の幅
+PLAY_AROUND = 3.0            # 「境目の前後を再生」で、境目の前とうしろに再生する秒数
 
 # ---- 記録するときの決まり
 FRAME_COUNT = 9
@@ -1111,7 +1115,8 @@ EDIT_HELP = ("境目(赤い線)はドラッグで動かせます。近くに絵�
              "何もない所をダブルクリックで境目を足し、境目をダブルクリック(または右クリック・Delete)で消します。"
              "← → で1コマずつ、Shift+← → で 0.5 秒ずつ動かせます。\n"
              "分かれてしまった CM は、下の一覧で Ctrl か Shift を押しながら選んで「選んだ CM をつなげる」(または J キー)で、1本にできます。"
-             "CM ではないものは、一覧で選んで Delete で外せます(どちらも、一覧の右クリックからも選べます)。")
+             "CM ではないものは、一覧で選んで Delete で外せます(どちらも、一覧の右クリックからも選べます)。\n"
+             "中身は、再生して確かめられます: P で境目の前後3秒、Enter で選んだ CM を頭から(左上の絵の所に出ます。音も出ます)。")
 
 
 def _make_window_classes(tk, ttk, messagebox, filedialog, simpledialog):
@@ -1122,7 +1127,7 @@ def _make_window_classes(tk, ttk, messagebox, filedialog, simpledialog):
             super().__init__(owner)
             self.owner, self.file, self.ffmpeg, self.on_done, self.on_remove = owner, file, ffmpeg, on_done, on_remove
             self.title("CM の境目を直す - " + os.path.basename(file["path"]))
-            self.geometry("1080x800")
+            self.geometry("1080x820")
             self.minsize(900, 600)
             self.model = BlockModel(block["bounds"], file.get("cuts") or [], file["duration"], block.get("keep"))
             self.silences = file.get("silences") or []
@@ -1135,6 +1140,8 @@ def _make_window_classes(tk, ttk, messagebox, filedialog, simpledialog):
             self._jobs, self._results = queue.Queue(), queue.Queue()
             self._pair_token, self._pair_after, self._pair_files = 0, None, ()
             self._audio_token = 0
+            self._player, self._play_span, self._play_after = None, None, None   # 再生中のもの
+            self.before_caption = tk.StringVar(value="境目の直前の絵")
             self._images = {}                        # 画面に出している画像(持っていないと、消えてしまう)
             self._thumbs, self._thumb_asked, self._row_keys = {}, set(), []
             self._tmp = tempfile.mkdtemp(prefix="cm_collector_")
@@ -1156,7 +1163,8 @@ def _make_window_classes(tk, ttk, messagebox, filedialog, simpledialog):
             ttk.Button(row, text="◀ 1コマ", width=8, command=lambda: self._nudge(-FRAME_STEP)).pack(side=tk.LEFT, padx=(12, 0))
             ttk.Button(row, text="1コマ ▶", width=8, command=lambda: self._nudge(FRAME_STEP)).pack(side=tk.LEFT, padx=(4, 0))
             ttk.Button(row, text="この境目を消す", command=self._delete_selected).pack(side=tk.LEFT, padx=(12, 0))
-            ttk.Button(row, text="前後2秒を試聴 (P)", command=self._play).pack(side=tk.RIGHT)
+            ttk.Button(row, text="▶ 境目の前後を再生 (P)", command=self._play).pack(side=tk.RIGHT)
+            ttk.Button(row, text="▶ 選んだ CM を再生 (Enter)", command=self._play_cm).pack(side=tk.RIGHT, padx=(0, 6))
 
             row = ttk.Frame(self, padding=(10, 6, 10, 0))
             row.pack(fill=tk.X)
@@ -1180,7 +1188,7 @@ def _make_window_classes(tk, ttk, messagebox, filedialog, simpledialog):
             mid.pack(fill=tk.BOTH, expand=True)
             left = ttk.Frame(mid)
             left.pack(side=tk.LEFT, fill=tk.Y)
-            ttk.Label(left, text="境目の直前の絵").pack(anchor="w")
+            ttk.Label(left, textvariable=self.before_caption).pack(anchor="w")
             self.before_label = ttk.Label(left, text="(境目を選ぶと、ここに出ます)", width=40, anchor="center")
             self.before_label.pack(anchor="w")
             ttk.Label(left, text="境目の直後の絵").pack(anchor="w", pady=(8, 0))
@@ -1212,6 +1220,7 @@ def _make_window_classes(tk, ttk, messagebox, filedialog, simpledialog):
             self.tree.bind("<Delete>", lambda e: (self._remove_rows(), "break")[1])   # 一覧の上では、境目ではなく CM を外す
             self.menu = tk.Menu(self, tearoff=0)
             self.menu.add_command(label="選んだ CM をつなげる", command=self._join)
+            self.menu.add_command(label="▶ この CM を再生", command=self._play_cm)
             self.menu.add_command(label="CM ではないので外す", command=self._remove_rows)
             self.menu.add_separator()
             self.menu.add_command(label="収集する / しない を切りかえる", command=self._toggle_keep)
@@ -1232,6 +1241,7 @@ def _make_window_classes(tk, ttk, messagebox, filedialog, simpledialog):
             self.bind("<Key-J>", lambda e: self._join())
             self.bind("<Key-p>", lambda e: self._play())
             self.bind("<Key-P>", lambda e: self._play())
+            self.bind("<Return>", lambda e: self._play_cm())
             self.bind("<Destroy>", self._on_destroy)
             self.protocol("WM_DELETE_WINDOW", self._close)
 
@@ -1571,14 +1581,129 @@ def _make_window_classes(tk, ttk, messagebox, filedialog, simpledialog):
             self._pair_after = self.after(250, lambda: self._jobs.put(("pair", token, t)))
 
         def _play(self):
+            """選んだ境目の前後(3秒ずつ)を、絵と音で再生する"""
             if self.sel is None:
+                self.status_var.set("先に、境目を選んでください")
                 return
-            if sys.platform != "win32":
-                self.status_var.set("試聴は、Windows でだけ使えます")
+            t = self.model.bounds[self.sel]
+            self._start_play(max(0.0, t - PLAY_AROUND), min(self.model.duration, t + PLAY_AROUND), "境目の前後")
+
+        def _play_cm(self):
+            """一覧で選んだ CM(いくつか選んでいるときは、いちばん上)を、頭から終わりまで再生する"""
+            rows = self._chosen_rows()
+            index = rows[0] if rows else self.sel
+            if index is None or index >= len(self.model.keep):
+                self.status_var.set("先に、一覧で CM を選んでください")
                 return
+            self._start_play(self.model.bounds[index], self.model.bounds[index + 1], f"{index + 1} 番の CM")
+
+        def _start_play(self, start, end, what):
+            if self._player is not None and self._play_span == (start, end):
+                self._stop_play()                        # 再生中に同じものをもう一度押したら、止める
+                self.status_var.set("再生を止めました")
+                return
+            self._stop_play()
             self._audio_token += 1
-            self.status_var.set("試聴の準備をしています...")
-            self._jobs.put(("audio", self._audio_token, self.model.bounds[self.sel]))
+            self._play_span = (start, end)
+            self.status_var.set(what + "を再生する準備をしています...")
+            self._jobs.put(("play", self._audio_token, (start, end)))
+
+        def _read_frames(self, player):
+            """ffmpeg が出す絵(PPM)を、1枚ずつ読んで、ためる(別スレッド)。たまりすぎたら待つので、作りすぎない"""
+            out = player["proc"].stdout
+            try:
+                while not player["stop"]:
+                    head = out.readline() + out.readline() + out.readline()      # 「P6」「幅 高さ」「255」
+                    parts = head.split()
+                    if len(parts) < 4:
+                        break
+                    body = out.read(int(parts[1]) * int(parts[2]) * 3)
+                    if len(body) < int(parts[1]) * int(parts[2]) * 3:
+                        break
+                    while not player["stop"]:
+                        try:
+                            player["frames"].put(head + body, timeout=0.2)
+                            break
+                        except queue.Full:
+                            pass
+            except Exception:  # noqa: BLE001
+                pass
+            finally:
+                player["done"] = True
+
+        def _play_tick(self):
+            """再生中の絵を、時計に合わせて1枚ずつ出す(遅れたぶんは、とばす)"""
+            self._play_after = None
+            player = self._player
+            if player is None or self._closed:
+                return
+            now = time.monotonic()
+            if player["t0"] is None:
+                if player["frames"].empty() and not player["done"]:
+                    self._play_after = self.after(30, self._play_tick)
+                    return
+                player["t0"] = now
+                if player["wav"]:
+                    try:
+                        import winsound
+                        winsound.PlaySound(player["wav"], winsound.SND_FILENAME | winsound.SND_ASYNC | winsound.SND_NODEFAULT)
+                    except Exception:  # noqa: BLE001
+                        pass
+                self.before_caption.set("再生中(同じボタンをもう一度押すと、止まります)")
+                self.status_var.set("再生しています。帯の上の緑の線が、いま再生している所です")
+            elapsed = now - player["t0"]
+            frame = None
+            while player["shown"] <= int(elapsed * PLAY_FPS):
+                try:
+                    frame = player["frames"].get_nowait()
+                    player["shown"] += 1
+                except queue.Empty:
+                    break
+            if frame is not None:
+                self._images["play"] = tk.PhotoImage(master=self, data=frame, format="ppm")
+                self.before_label.configure(image=self._images["play"], text="", width=0)
+            x = self._x(min(player["end"], player["start"] + elapsed))
+            self.canvas.delete("playhead")
+            self.canvas.create_line(x, 16, x, 116, fill="#00a040", width=2, tags="playhead")
+            if elapsed >= player["end"] - player["start"] + 0.3 or (player["done"] and player["frames"].empty()):
+                self._stop_play(finished=True)
+                self.status_var.set("再生が終わりました")
+                return
+            self._play_after = self.after(30, self._play_tick)
+
+        def _stop_play(self, finished=False):
+            player, self._player, self._play_span = self._player, None, None
+            self._audio_token += 1                       # 準備中のものがあれば、それも捨てる
+            if self._play_after is not None:
+                try:
+                    self.after_cancel(self._play_after)
+                except Exception:  # noqa: BLE001
+                    pass
+                self._play_after = None
+            if player is None:
+                return
+            self._kill_player(player, purge=not finished)
+            try:
+                self.canvas.delete("playhead")
+                self.before_caption.set("境目の直前の絵")
+                if "before" in self._images:
+                    self.before_label.configure(image=self._images["before"], text="", width=0)
+            except tk.TclError:
+                pass
+
+        @staticmethod
+        def _kill_player(player, purge=True):
+            player["stop"] = True
+            try:
+                player["proc"].kill()
+            except Exception:  # noqa: BLE001
+                pass
+            if purge and sys.platform == "win32":
+                try:
+                    import winsound
+                    winsound.PlaySound(None, winsound.SND_PURGE)
+                except Exception:  # noqa: BLE001
+                    pass
 
         def _open_tmp(self):
             """絵と音を作っている一時フォルダを開く(画面を閉じると、フォルダごと消える)"""
@@ -1611,19 +1736,29 @@ def _make_window_classes(tk, ttk, messagebox, filedialog, simpledialog):
                         path = self._new_file(".png")
                         grab_frame(self.ffmpeg, self.file["path"], t, path, height=54, deinterlace=True)   # 行の高さに収める
                         self._results.put(("thumb", token, path))
-                    elif kind == "audio":
+                    elif kind == "play":
                         if token != self._audio_token:
                             continue
-                        path = self._new_file(".wav")
-                        start = max(0.0, t - 2.0)
-                        cmd = [self.ffmpeg, "-hide_banner", "-nostdin", "-y", "-loglevel", "error", "-ss", f"{start:.3f}",
-                               "-t", f"{t + 2.0 - start:.3f}", "-i", self.file["path"], "-map", "0:a:0", "-vn",
-                               "-ac", "2", "-ar", "44100", "-c:a", "pcm_s16le", path]
-                        done = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, timeout=60,
-                                              creationflags=_NO_WINDOW)
-                        if done.returncode != 0 or not os.path.isfile(path):
-                            raise CmError("音を取り出せませんでした")
-                        self._results.put(("audio", token, path))
+                        start, end = t
+                        source, wav = self.file["path"], None
+                        if sys.platform == "win32":      # 音は、先に WAV にしておいて、絵が出はじめるのと同時に鳴らす
+                            wav = self._new_file(".wav")
+                            code, _out, _err = run_tool(
+                                [self.ffmpeg, "-hide_banner", "-nostdin", "-y", "-loglevel", "error", "-ss", f"{start:.3f}",
+                                 "-t", f"{end - start:.3f}", "-i", source, "-map", "0:a:0", "-vn", "-ac", "2", "-ar", "44100",
+                                 "-c:a", "pcm_s16le", wav], 60, lambda: token != self._audio_token or self._closed)
+                            if code != 0 or not os.path.isfile(wav):
+                                wav = None
+                        proc = subprocess.Popen(
+                            [self.ffmpeg, "-hide_banner", "-nostdin", "-loglevel", "error", "-ss", f"{start:.3f}",
+                             "-t", f"{end - start:.3f}", "-i", source, "-map", "0:v:0", "-an",
+                             "-vf", f"fps={PLAY_FPS},scale=trunc(iw*sar/2)*2:ih,setsar=1,scale={PLAY_WIDTH}:-2",
+                             "-f", "image2pipe", "-c:v", "ppm", "-"],
+                            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, creationflags=_NO_WINDOW)
+                        player = {"proc": proc, "frames": queue.Queue(maxsize=24), "start": start, "end": end, "wav": wav,
+                                  "t0": None, "shown": 0, "done": False, "stop": False}
+                        threading.Thread(target=self._read_frames, args=(player,), daemon=True).start()
+                        self._results.put(("play", token, player))
                 except CmError as e:
                     self._results.put(("error", kind, str(e)))
                 except Exception as e:  # noqa: BLE001
@@ -1655,7 +1790,8 @@ def _make_window_classes(tk, ttk, messagebox, filedialog, simpledialog):
                         if token == self._pair_token:
                             self._images["before"] = tk.PhotoImage(master=self, file=before)
                             self._images["after"] = tk.PhotoImage(master=self, file=after)
-                            self.before_label.configure(image=self._images["before"], text="", width=0)
+                            if self._player is None:     # 再生中は、上の絵を再生に使っている
+                                self.before_label.configure(image=self._images["before"], text="", width=0)
                             self.after_label.configure(image=self._images["after"], text="", width=0)
                             self._forget(*self._pair_files)      # 前の境目の絵は消す(いまの絵は、フォルダに残す)
                             self._pair_files = (before, after)
@@ -1667,12 +1803,13 @@ def _make_window_classes(tk, ttk, messagebox, filedialog, simpledialog):
                         for row, row_key in enumerate(self._row_keys):
                             if row_key == key and self.tree.exists(str(row)):
                                 self.tree.item(str(row), image=self._thumbs[key])
-                    elif kind == "audio":
-                        token, path = rest
-                        if token == self._audio_token:
-                            import winsound
-                            winsound.PlaySound(path, winsound.SND_FILENAME | winsound.SND_ASYNC | winsound.SND_NODEFAULT)
-                            self.status_var.set("境目の前後2秒を再生しています")
+                    elif kind == "play":
+                        token, player = rest
+                        if token == self._audio_token and not self._closed:
+                            self._player = player
+                            self._play_tick()
+                        else:
+                            self._kill_player(player, purge=False)
                     elif kind == "error":
                         if rest[0] != "thumb":
                             self.status_var.set(rest[1])
@@ -1704,6 +1841,9 @@ def _make_window_classes(tk, ttk, messagebox, filedialog, simpledialog):
         def _cleanup(self):
             self._closed = True
             self._jobs.put(None)
+            player, self._player = self._player, None
+            if player is not None:
+                self._kill_player(player, purge=False)
             if sys.platform == "win32":
                 try:
                     import winsound
