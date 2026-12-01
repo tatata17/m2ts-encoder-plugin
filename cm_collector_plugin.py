@@ -13,7 +13,8 @@ m2ts-encoder のプラグイン: CM を収集する
 探しかた(候補の出しかた):
   CM と CM の間は、黒い画面を挟まずに直接切りかわるのがふつうなので、黒い画面には頼りません。
   「音が途切れる所」と「絵が大きく切りかわる所(カット)」を拾い、その間隔が 5秒の倍数(5 / 10 / 15 / 30秒…)で
-  続いている所を、CM のブロックの候補にします。
+  続いている所を、CM のブロックの候補にします。音が途切れなくても、強いカットは、それだけで境目の候補にします
+  (ただし、CM の中のカットで細かく割れないように、音の途切れのある候補が先。強いカットだけの候補は、ほかに進む先が無いときだけ使います)。
   あわせて、画面の右上に出る局のロゴ(ウォーターマーク)も見ます。CM の間はロゴが消えるので、ロゴが出ている部分は
   ブロックから外し、ロゴが消えている所は(間隔で拾えなくても)ブロックの候補にします。ロゴの無い局や、右上以外に出る局では、
   自動で「見分けられない」と判断して、音と絵の切りかわりだけで探します。
@@ -35,6 +36,11 @@ m2ts-encoder のプラグイン: CM を収集する
   境目の直前・直後の絵を見る / 境目の前後2秒の音を聞く / CM ごとに「収集する・しない」を切りかえる。
   このとき見せる絵と音は、Windows の一時フォルダに作り、画面を閉じるときに消します(録画のあるフォルダには、何も作りません)。
   「一時フォルダを開く」で、その場所を開けます。
+
+検出のチェック(探しかたの良し悪しを、数字で見る):
+  CM を収集すると、そのとき確定した境目を、CMライブラリの truth.json に「正解」として残します。
+  あとで同じ録画を足して「CMを探す」をしてから「検出のチェック」を押すと、正解の境目のうち、候補が出た割合・出なかった数・
+  正解でない候補の数を出します(結果は CMライブラリの _check フォルダにも残ります)。探しかたを変えたときの見くらべ用です。
 
 文字認識:
   Tesseract(日本語のデータ jpn つき)が入っていれば、9枚の画像から文字を読んで、info.json と text.txt に残します。
@@ -61,7 +67,7 @@ import tempfile
 import threading
 
 PLUGIN_API_VERSION = 1
-PLUGIN_VERSION = "2026.12.01.10"
+PLUGIN_VERSION = "2026.12.01.11"
 
 MENU_LABEL = "CMを収集する..."
 LOG_PREFIX = "[CM収集] "
@@ -69,6 +75,9 @@ SETTING_LIBRARY, SETTING_CLIP = "plugin_cm_collector_library", "plugin_cm_collec
 SETTING_TESSERACT = "plugin_cm_collector_tesseract"
 EXTENSIONS = (".ts", ".m2ts", ".mts", ".mp4", ".mkv")
 INDEX_NAME = "index.json"
+TRUTH_NAME = "truth.json"          # 確定した境目の記録(検出のチェックに使う「正解」)
+CHECK_FOLDER = "_check"            # 検出のチェックの結果を置くフォルダ(CMライブラリの中)
+CHECK_TOLERANCE = 1.0              # 正解の境目から、この秒数以内に候補があれば「出た」と数える
 _NO_WINDOW = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
 
 # ---- 探すときの目安
@@ -90,6 +99,7 @@ LOGO_MIN_SEC = 8.0           # ロゴが消えている時間が、これより�
 LOGO_BLOCK_SEC = (25.0, 600.0)   # ロゴが消えている所を、そのままブロックの候補にするときの長さの範囲
 JOIN_GAP_SEC = 20.0          # となりのブロックとの間が、これより短ければ、1つのブロックにまとめる
 JOIN_GAP_LOGO_SEC = 45.0     # 間にロゴが出ていない(番組ではない)なら、ここまで離れていても、まとめる
+SOFT_HOPS_MAX = 1            # 音の途切れが無い候補(強いカットだけ)を、つづけて境目にしてよい回数
 SNAP_SEC = 0.5               # 境目を動かすとき、この秒数より近くにカットがあれば、そこに吸いつける
 QUICK_LENGTHS = (5, 10, 15, 30)
 
@@ -122,6 +132,27 @@ def find_tool(app_module, name):
         except Exception:  # noqa: BLE001
             pass
     return shutil.which(name)
+
+
+def run_tool(cmd, timeout, should_stop=None):
+    """
+    道具(ffmpeg など)を動かして、終わるのを待つ。待っている間も中止の合図を見て、合図があれば、すぐに止める。
+    戻り値: (終了コード, 出力, エラー出力)。中止・時間切れのときは CmError
+    """
+    proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                            creationflags=_NO_WINDOW)
+    waited = 0.0
+    while True:
+        try:
+            out, err = proc.communicate(timeout=0.25)
+            return proc.returncode, out, err
+        except subprocess.TimeoutExpired:
+            waited += 0.25
+            stopped = should_stop is not None and should_stop()
+            if stopped or waited >= timeout:
+                proc.kill()
+                proc.communicate()
+                raise CmError("中止しました" if stopped else "時間がかかりすぎたので、止めました")
 
 
 def time_text(seconds, decimals=0):
@@ -345,17 +376,19 @@ def absent_share(start, end, absent):
 
 def boundary_candidates(silences, cuts):
     """
-    境目の候補を作る。音の途切れ1つにつき1つ。途切れのそばにカットがあれば、そのカットの時刻(いちばん強いもの)、
-    無ければ途切れのまん中。戻り値: [{"time": 秒, "cut": カットの強さ(無ければ 0)}](時刻の順)
+    境目の候補を作る。
+      ・音の途切れ1つにつき1つ。途切れのそばにカットがあれば、そのカットの時刻(いちばん強いもの)、無ければ途切れのまん中
+      ・音の途切れが無くても、強いカットは、それだけで候補にする(音楽が続いたまま次の CM に切りかわる所を、落とさないため)
+    戻り値: [{"time": 秒, "cut": カットの強さ(無ければ 0), "kind": "無音+カット" / "無音" / "カット"}](時刻の順)
     """
     result = []
     for start, end in silences:
         near = [(score, t) for t, score in cuts if start - CUT_NEAR_SILENCE <= t <= end + CUT_NEAR_SILENCE]
         if near:
             score, t = max(near)
-            result.append({"time": t, "cut": score})
+            result.append({"time": t, "cut": score, "kind": "無音+カット"})
         else:
-            result.append({"time": (start + end) / 2, "cut": 0.0})
+            result.append({"time": (start + end) / 2, "cut": 0.0, "kind": "無音"})
     result.sort(key=lambda c: c["time"])
     merged = []
     for c in result:                                     # ごく近い候補は、強いほうを残す
@@ -364,7 +397,21 @@ def boundary_candidates(silences, cuts):
                 merged[-1] = c
         else:
             merged.append(c)
-    return merged
+    hard_times = [c["time"] for c in merged]
+    position, soft = 0, []
+    for t, score in sorted(cuts):
+        if score < SCENE_STRONG:
+            continue
+        while position < len(hard_times) and hard_times[position] < t - 1.0:
+            position += 1
+        if position < len(hard_times) and abs(hard_times[position] - t) < 1.0:
+            continue                                     # 音の途切れの候補が、すぐそばにある
+        if soft and t - soft[-1]["time"] < 1.0:
+            if score > soft[-1]["cut"]:
+                soft[-1] = {"time": t, "cut": score, "kind": "カット"}
+        else:
+            soft.append({"time": t, "cut": score, "kind": "カット"})
+    return sorted(merged + soft, key=lambda c: c["time"])
 
 
 def on_grid(gap):
@@ -383,19 +430,34 @@ def find_blocks(candidates, absent=None):
     戻り値: [{"start": 秒, "end": 秒, "bounds": [境目の時刻…(両端をふくむ)], "by": "間隔" / "ロゴ"}]
     """
     times = [c["time"] for c in candidates]
+    soft = [c.get("kind") == "カット" for c in candidates]     # 音の途切れが無い、強いカットだけの候補
     used, blocks = set(), []
     for first in range(len(times)):
-        if first in used:
-            continue
-        chain, current = [first], first
+        if first in used or soft[first]:
+            continue                                     # つながりは、音の途切れのある候補から始める
+        chain, current, soft_run = [first], first, 0
         while True:
-            following = next((j for j in range(current + 1, len(times))
-                              if j not in used and on_grid(times[j] - times[current])), None)
-            # いちばん近い「5秒の倍数の所にある候補」へ進む。あいだに、倍数に乗らない候補があっても、とばす
-            if following is None or times[following] - times[current] > SEGMENT_MAX_SEC + GRID_TOLERANCE:
+            reach = []
+            for j in range(current + 1, len(times)):
+                if times[j] - times[current] > SEGMENT_MAX_SEC + GRID_TOLERANCE:
+                    break
+                if j not in used and on_grid(times[j] - times[current]):
+                    reach.append(j)
+            # いちばん近い「5秒の倍数の所にある、音の途切れの候補」へ進む。あいだに、倍数に乗らない候補があっても、とばす。
+            # それが無いときだけ、強いカットだけの候補(いちばん強いもの)へ進む。CM の中のカットで細かく割れないように、
+            # これは続けて SOFT_HOPS_MAX 回まで
+            hard = [j for j in reach if not soft[j]]
+            if hard:
+                following = hard[0]
+            elif reach and soft_run < SOFT_HOPS_MAX:
+                following = max(reach, key=lambda j: candidates[j].get("cut", 0.0))
+            else:
                 break
+            soft_run = soft_run + 1 if soft[following] else 0
             chain.append(following)
             current = following
+        while len(chain) > 1 and soft[chain[-1]]:
+            chain.pop()                                  # ブロックの端は、音の途切れのある候補にする
         pieces = [chain]
         if absent is not None:                           # ロゴが出ている部分(番組)で、つながりを切る(両端も、途中も)
             pieces = [[chain[0]]]
@@ -405,6 +467,10 @@ def find_blocks(candidates, absent=None):
                 else:
                     pieces[-1].append(after)
         for piece in pieces:
+            while piece and soft[piece[0]]:
+                piece.pop(0)
+            while piece and soft[piece[-1]]:
+                piece.pop()
             if len(piece) - 1 >= BLOCK_MIN_SEGMENTS and times[piece[-1]] - times[piece[0]] >= BLOCK_MIN_SEC:
                 used.update(piece)
                 bounds = [round(times[i], 3) for i in piece]
@@ -414,11 +480,12 @@ def find_blocks(candidates, absent=None):
             continue
         if any(a < block["end"] and block["start"] < b for block in blocks):
             continue
-        head = min((t for t in times if abs(t - a) <= 6.0), key=lambda t: abs(t - a), default=None)
-        tail = min((t for t in times if abs(t - b) <= 6.0), key=lambda t: abs(t - b), default=None)
+        firm = [t for t, is_soft in zip(times, soft) if not is_soft]
+        head = min((t for t in firm if abs(t - a) <= 6.0), key=lambda t: abs(t - a), default=None)
+        tail = min((t for t in firm if abs(t - b) <= 6.0), key=lambda t: abs(t - b), default=None)
         if head is None or tail is None or tail - head < LOGO_BLOCK_SEC[0]:
             continue                                     # 両端に、音の途切れ(境目の候補)が無い所は、暗い場面などかもしれない
-        bounds = [round(t, 3) for t in times if head <= t <= tail]
+        bounds = [round(t, 3) for t in firm if head <= t <= tail]
         blocks.append({"start": bounds[0], "end": bounds[-1], "bounds": bounds, "by": "ロゴ"})
     blocks.sort(key=lambda block: block["start"])
     merged = []
@@ -467,7 +534,7 @@ _FRAME_FILTER = (f"bwdif=mode=send_frame:deint=interlaced,scale=trunc(iw*sar/2)*
                  f"scale='min({FRAME_MAX_WIDTH},iw)':-2")
 
 
-def grab_frame(ffmpeg, src, t, dst, width=None, deinterlace=False, timeout=60, height=None):
+def grab_frame(ffmpeg, src, t, dst, width=None, deinterlace=False, timeout=60, height=None, should_stop=None):
     """時刻 t の画像を1枚、dst に書き出す(width か height を決めると、その大きさに縮める)。できなければ CmError"""
     vf = _FRAME_FILTER if width is None and height is None else (
         ("bwdif=mode=send_frame:deint=interlaced," if deinterlace else "")
@@ -476,15 +543,15 @@ def grab_frame(ffmpeg, src, t, dst, width=None, deinterlace=False, timeout=60, h
     cmd = [ffmpeg, "-hide_banner", "-nostdin", "-y", "-loglevel", "error", "-ss", f"{max(0.0, t):.3f}", "-i", src,
            "-map", "0:v:0", "-frames:v", "1", "-vf", vf, "-q:v", "3", dst]
     try:
-        done = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, timeout=timeout, creationflags=_NO_WINDOW)
-    except Exception as e:  # noqa: BLE001
+        code, _out, err = run_tool(cmd, timeout, should_stop)
+    except OSError as e:
         raise CmError(f"画像を取り出せませんでした({type(e).__name__}: {e})")
-    if done.returncode != 0 or not os.path.isfile(dst) or os.path.getsize(dst) == 0:
-        tail = done.stderr.decode("utf-8", errors="replace").strip().splitlines()[-1:] or ["理由は分かりません"]
+    if code != 0 or not os.path.isfile(dst) or os.path.getsize(dst) == 0:
+        tail = err.decode("utf-8", errors="replace").strip().splitlines()[-1:] or ["理由は分かりません"]
         raise CmError("画像を取り出せませんでした: " + tail[0])
 
 
-def image_hashes(ffmpeg, pattern, count):
+def image_hashes(ffmpeg, pattern, count, should_stop=None):
     """
     連番の画像(pattern=…%02d.jpg)から、1枚ずつの指紋(64ビットの整数)を作る。
     小さな白黒画像(横9×縦8)にして、横にとなり合う点の明るさの大小を、1ビットずつ並べたもの(dHash)。
@@ -493,13 +560,13 @@ def image_hashes(ffmpeg, pattern, count):
     cmd = [ffmpeg, "-hide_banner", "-nostdin", "-loglevel", "error", "-start_number", "1", "-i", pattern,
            "-vf", f"scale={HASH_W}:{HASH_H}:flags=area,format=gray", "-f", "rawvideo", "-"]
     try:
-        done = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, timeout=120, creationflags=_NO_WINDOW)
-    except Exception as e:  # noqa: BLE001
+        code, out, _err = run_tool(cmd, 120, should_stop)
+    except OSError as e:
         raise CmError(f"画像の指紋を作れませんでした({type(e).__name__}: {e})")
     size = HASH_W * HASH_H
-    if done.returncode != 0 or len(done.stdout) < size * count:
+    if code != 0 or len(out) < size * count:
         raise CmError("画像の指紋を作れませんでした")
-    return [dhash(done.stdout[i * size:(i + 1) * size]) for i in range(count)]
+    return [dhash(out[i * size:(i + 1) * size]) for i in range(count)]
 
 
 def dhash(gray):
@@ -586,24 +653,27 @@ def ocr_folder(ocr, folder, should_stop=lambda: False):
             continue
         if should_stop():
             raise CmError("中止しました")
+        big = os.path.join(folder, "_ocr.png")
         try:
-            source, data = image, None
+            source = image
             if ocr.get("ffmpeg"):                        # 白黒にして大きくしておくと、小さな字が読みやすくなる
-                big = subprocess.run([ocr["ffmpeg"], "-hide_banner", "-nostdin", "-loglevel", "error", "-i", image,
-                                      "-vf", f"scale={OCR_WIDTH}:-2:flags=lanczos,format=gray", "-frames:v", "1",
-                                      "-f", "image2pipe", "-c:v", "png", "-"],
-                                     stdin=subprocess.DEVNULL, capture_output=True, timeout=60, creationflags=_NO_WINDOW)
-                if big.returncode == 0 and big.stdout:
-                    source, data = "stdin", big.stdout
-            done = subprocess.run([ocr["exe"], source, "stdout", "-l", ocr["langs"], "--psm", "11"],
-                                  input=data, stdin=(subprocess.DEVNULL if data is None else None),
-                                  capture_output=True, timeout=120, creationflags=_NO_WINDOW)
-        except Exception as e:  # noqa: BLE001
+                code, _out, _err = run_tool([ocr["ffmpeg"], "-hide_banner", "-nostdin", "-y", "-loglevel", "error", "-i", image,
+                                             "-vf", f"scale={OCR_WIDTH}:-2:flags=lanczos,format=gray", "-frames:v", "1", big],
+                                            60, should_stop)
+                if code == 0 and os.path.isfile(big):
+                    source = big
+            code, out, err = run_tool([ocr["exe"], source, "stdout", "-l", ocr["langs"], "--psm", "11"], 120, should_stop)
+        except OSError as e:
             raise CmError(f"文字を読めませんでした({type(e).__name__}: {e})")
-        if done.returncode != 0:
+        finally:
+            try:
+                os.remove(big)
+            except OSError:
+                pass
+        if code != 0:
             raise CmError("文字を読めませんでした: "
-                          + (done.stderr.decode("utf-8", errors="replace").strip().splitlines()[-1:] or ["理由は分かりません"])[0])
-        texts.append(done.stdout.decode("utf-8", errors="replace"))
+                          + (err.decode("utf-8", errors="replace").strip().splitlines()[-1:] or ["理由は分かりません"])[0])
+        texts.append(out.decode("utf-8", errors="replace"))
     if not texts:
         raise CmError("画像がありません")
     return clean_ocr(texts)
@@ -670,6 +740,91 @@ def save_json(path, data):
     os.replace(tmp, path)
 
 
+# ----------------------------------------------------------------------
+# 正解の記録と、検出のチェック(探しかたを変えたときに、良くなったか悪くなったかを数字で見る)
+# ----------------------------------------------------------------------
+def load_truth(library):
+    """確定した境目の記録(truth.json)。無ければ空。壊れていたら CmError"""
+    path = os.path.join(library, TRUTH_NAME)
+    if not os.path.exists(path):
+        return {"version": 1, "files": {}}
+    try:
+        with open(path, encoding="utf-8") as f:
+            data = json.load(f)
+        if not isinstance(data.get("files"), dict):
+            raise ValueError("files がありません")
+        return data
+    except Exception as e:  # noqa: BLE001
+        raise CmError(f"正解の記録({TRUTH_NAME})を読めません({e})")
+
+
+def save_truth(library, src, duration, bounds, keep):
+    """収集したブロックの境目を、正解として残す。同じ録画の、重なる範囲の古い記録は、入れかえる"""
+    data = load_truth(library)
+    entry = data["files"].setdefault(os.path.basename(src), {"duration": round(float(duration), 2), "blocks": []})
+    start, end = bounds[0], bounds[-1]
+    entry["blocks"] = [b for b in entry.get("blocks", []) if not (b["start"] < end and start < b["end"])]
+    entry["blocks"].append({"start": start, "end": end, "bounds": [round(b, 3) for b in bounds], "keep": list(keep),
+                            "saved": datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"), "plugin": PLUGIN_VERSION})
+    entry["blocks"].sort(key=lambda b: b["start"])
+    save_json(os.path.join(library, TRUTH_NAME), data)
+
+
+def check_detection(truth_blocks, candidates, auto_blocks, tolerance=CHECK_TOLERANCE):
+    """
+    正解(truth_blocks)と、いまの探しかたの結果(candidates = 境目の候補、auto_blocks = 自動で出したブロックの境目の一覧)を比べる。
+    戻り値: 数えた結果の dict
+    """
+    def near(t, others):
+        return any(abs(t - o) <= tolerance for o in others)
+    truth = [t for block in truth_blocks for t in block["bounds"]]
+    spans = [(block["start"] - tolerance, block["end"] + tolerance) for block in truth_blocks]
+    firm = [c["time"] for c in candidates if c.get("kind") != "カット"]
+    soft = [c["time"] for c in candidates if c.get("kind") == "カット"]
+    auto = [t for bounds in auto_blocks for t in bounds]
+    inside = [t for t in firm + soft if any(a <= t <= b for a, b in spans)]
+    auto_inside = [t for t in auto if any(a <= t <= b for a, b in spans)]
+    return {
+        "truth": len(truth),
+        "hit": sum(1 for t in truth if near(t, firm + soft)),               # 候補が出た境目
+        "hit_soft_only": sum(1 for t in truth if not near(t, firm) and near(t, soft)),   # うち、強いカットだけで拾えたもの
+        "hit_auto": sum(1 for t in truth if near(t, auto)),                 # 自動で、ブロックの境目になっていたもの
+        "missed": [t for t in truth if not near(t, firm + soft)],           # 候補が出なかった境目
+        "extra": sum(1 for t in inside if not near(t, truth)),              # 正解のブロックの中の、正解でない候補
+        "extra_auto": sum(1 for t in auto_inside if not near(t, truth)),    # 同じく、自動で境目にしてしまったもの
+        "stray_blocks": sum(1 for bounds in auto_blocks                      # 正解のどのブロックとも重ならない、自動のブロック
+                            if not any(bounds[0] < b and a < bounds[-1] for a, b in spans)),
+        "truth_blocks": len(truth_blocks), "auto_blocks": len(auto_blocks),
+    }
+
+
+def check_report(results):
+    """results = [(ファイル名, check_detection の結果)…] を、読める文にする"""
+    def percent(part, whole):
+        return f"{part} / {whole}({part * 100 // whole if whole else 0}%)"
+    lines = [f"CM収集プラグイン {PLUGIN_VERSION} 検出のチェック  {datetime.datetime.now():%Y-%m-%d %H:%M}",
+             f"正解の境目から ±{CHECK_TOLERANCE:g} 秒以内に候補があれば「出た」と数えています。", ""]
+    total = {}
+    for name, r in results:
+        lines += [name,
+                  f"  正解: ブロック {r['truth_blocks']} 個 / 境目 {r['truth']} 個   自動で出たブロック: {r['auto_blocks']} 個",
+                  f"  候補が出た境目: {percent(r['hit'], r['truth'])}(うち、強いカットだけで拾えたもの {r['hit_soft_only']} 個)",
+                  f"  自動でブロックの境目になっていたもの: {percent(r['hit_auto'], r['truth'])}",
+                  f"  候補が出なかった境目: {len(r['missed'])} 個" + ("  " + " ".join(time_text(t, 1) for t in r["missed"][:20]) if r["missed"] else ""),
+                  f"  正解のブロックの中の、正解でない候補: {r['extra']} 個(うち、自動で境目にしてしまったもの {r['extra_auto']} 個)",
+                  f"  正解のどのブロックとも重ならない、自動のブロック: {r['stray_blocks']} 個", ""]
+        for key, value in r.items():
+            total[key] = total.get(key, 0) + (len(value) if isinstance(value, list) else value)
+    if len(results) > 1:
+        lines += ["あわせて",
+                  f"  候補が出た境目: {percent(total['hit'], total['truth'])}(うち、強いカットだけ {total['hit_soft_only']} 個)",
+                  f"  自動でブロックの境目になっていたもの: {percent(total['hit_auto'], total['truth'])}",
+                  f"  候補が出なかった境目: {total['missed']} 個 / 正解でない候補: {total['extra']} 個(自動で境目にしたもの {total['extra_auto']} 個)"
+                  f" / 正解と重ならない自動のブロック: {total['stray_blocks']} 個", ""]
+    lines.append("「正解と重ならない自動のブロック」は、その録画の CM をぜんぶ収集したあとでないと、ほんとうの外れかどうかは分かりません。")
+    return "\n".join(lines)
+
+
 def find_same(index, hashes, duration):
     for item in index["items"]:
         try:
@@ -713,8 +868,8 @@ def collect_cm(ffmpeg, src, start, end, library, meta, save_clip=False, log=lamb
         for number, t in enumerate(frame_times(start, end), 1):
             if should_stop():
                 raise CmError("中止しました")
-            grab_frame(ffmpeg, src, t, os.path.join(work, f"{number:02d}.jpg"))
-        hashes = image_hashes(ffmpeg, os.path.join(work, "%02d.jpg"), FRAME_COUNT)
+            grab_frame(ffmpeg, src, t, os.path.join(work, f"{number:02d}.jpg"), should_stop=should_stop)
+        hashes = image_hashes(ffmpeg, os.path.join(work, "%02d.jpg"), FRAME_COUNT, should_stop)
         now = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         aired = meta.get("broadcast_date") or ""
         seen = {"file": os.path.basename(src), "at": round(start, 2), "program": meta.get("program_name") or "",
@@ -743,10 +898,10 @@ def collect_cm(ffmpeg, src, start, end, library, meta, save_clip=False, log=lamb
             cmd = [ffmpeg, "-hide_banner", "-nostdin", "-y", "-loglevel", "error", "-ss", f"{start:.3f}", "-t", f"{duration:.3f}",
                    "-i", src, "-map", "0:v:0", "-map", "0:a?", "-c", "copy", "-avoid_negative_ts", "make_zero",
                    os.path.join(work, "clip" + ext)]
-            done = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, timeout=600, creationflags=_NO_WINDOW)
-            if done.returncode != 0:
+            code, _out, err = run_tool(cmd, 600, should_stop)
+            if code != 0:
                 log("動画の切りぬきは、できませんでした(画像だけ記録します): "
-                    + (done.stderr.decode("utf-8", errors="replace").strip().splitlines()[-1:] or [""])[0])
+                    + (err.decode("utf-8", errors="replace").strip().splitlines()[-1:] or [""])[0])
                 try:
                     os.remove(os.path.join(work, "clip" + ext))
                 except OSError:
@@ -1647,6 +1802,8 @@ def _make_window_classes(tk, ttk, messagebox, filedialog, simpledialog):
             self.clear_button = ttk.Button(ops, text="一覧を空にする", command=self._clear)
             self.clear_button.pack(side=tk.LEFT, padx=(6, 0))
             ttk.Button(ops, text="閉じる", command=self._close).pack(side=tk.RIGHT)
+            self.check_button = ttk.Button(ops, text="検出のチェック(正解と比べる)...", command=self._check)
+            self.check_button.pack(side=tk.RIGHT, padx=(0, 6))
             ops = ttk.Frame(self, padding=(10, 6))
             ops.pack(fill=tk.X)
             self.find_button = ttk.Button(ops, text="① CMを探す", command=self._start_find)
@@ -1708,6 +1865,7 @@ def _make_window_classes(tk, ttk, messagebox, filedialog, simpledialog):
             enable(self.collect_button, not busy and bool(self._ready_blocks()))
             enable(self.stop_button, busy)
             enable(self.ocr_pick_button, not busy)
+            enable(self.check_button, not busy and any(f.get("detected") for f in self.files))
             enable(self.ocr_redo_button, not busy and self.ocr is not None)
 
         def _refresh_file(self, n, keep_selection=None):
@@ -1883,6 +2041,47 @@ def _make_window_classes(tk, ttk, messagebox, filedialog, simpledialog):
             self._queue.put(("status", text))
             self.host.log(LOG_PREFIX + text)
 
+        # ---- 検出のチェック
+        def _check(self):
+            """いま一覧にある録画の「探した結果」を、前に収集したときの境目(正解)と比べて、数字で出す"""
+            if self._busy():
+                return
+            library = self.library_var.get().strip()
+            try:
+                truth = load_truth(library)["files"] if library and os.path.isdir(library) else {}
+            except CmError as e:
+                messagebox.showerror(WINDOW_TITLE, str(e), parent=self)
+                return
+            results = [(os.path.basename(f["path"]), check_detection(
+                truth[os.path.basename(f["path"])]["blocks"], f.get("candidates") or [], f.get("auto_blocks") or []))
+                for f in self.files if f.get("detected") and (truth.get(os.path.basename(f["path"])) or {}).get("blocks")]
+            if not results:
+                messagebox.showinfo(WINDOW_TITLE, "比べられる録画がありません。\n\n正解は、CM を収集したときに、CMライブラリに自動で残ります。\n"
+                                                  "前に収集した録画を、もう一度一覧に足して「CMを探す」をしてから、押してください。", parent=self)
+                return
+            text = check_report(results)
+            saved = ""
+            try:
+                folder = os.path.join(library, CHECK_FOLDER)
+                os.makedirs(folder, exist_ok=True)
+                path = os.path.join(folder, f"check_{datetime.datetime.now():%Y%m%d_%H%M%S}_{PLUGIN_VERSION}.txt")
+                with open(path, "w", encoding="utf-8-sig", newline="\r\n") as f:
+                    f.write(text + "\n")
+                saved = path
+            except OSError as e:
+                self.host.log(LOG_PREFIX + f"チェックの結果を保存できませんでした: {e}")
+            window = tk.Toplevel(self)
+            window.title("検出のチェック")
+            window.geometry("860x520")
+            ttk.Label(window, padding=(10, 8, 10, 0), wraplength=820, justify="left",
+                      text=("結果は、ここにも保存しました: " + saved) if saved else "結果は保存できませんでした(下の文を写してください)").pack(fill=tk.X)
+            box = tk.Text(window, wrap="word")
+            box.insert("1.0", text)
+            box.configure(state="disabled")
+            box.pack(fill=tk.BOTH, expand=True, padx=10, pady=10)
+            self.host.log(LOG_PREFIX + "検出のチェック: " + " / ".join(
+                f"{name}: 候補が出た境目 {r['hit']}/{r['truth']}" for name, r in results))
+
         def _tool(self, name):
             path = find_tool(self.app_module, name)
             if not path:
@@ -1934,7 +2133,7 @@ def _make_window_classes(tk, ttk, messagebox, filedialog, simpledialog):
                              else "CM らしい所は、見つかりませんでした(「ブロックを手で足す」で、場所を決められます)")
                     state += "。右上のロゴも手がかりにしました" if absent is not None else "。右上のロゴは見分けられませんでした"
                     update = {"duration": info["duration"], "silences": silences, "cuts": cuts, "candidates": candidates,
-                              "logo_absent": absent,
+                              "logo_absent": absent, "auto_blocks": [list(b["bounds"]) for b in blocks],
                               "blocks": blocks, "state": state, "tag": "", "detected": True}
                     found += len(blocks)
                 except CmError as e:
@@ -2017,7 +2216,8 @@ def _make_window_classes(tk, ttk, messagebox, filedialog, simpledialog):
                 return
             start, end = span[0], min(span[1], file["duration"])
             cuts = file.get("cuts") or []
-            block = new_block(snap_time(start, cuts), snap_time(end, cuts), file.get("candidates") or [])
+            block = new_block(snap_time(start, cuts), snap_time(end, cuts),
+                              [c for c in file.get("candidates") or [] if c.get("kind") != "カット"])
             block["manual"] = True
             file["blocks"].append(block)
             file["blocks"].sort(key=lambda x: x["start"])
@@ -2112,6 +2312,11 @@ def _make_window_classes(tk, ttk, messagebox, filedialog, simpledialog):
                     update = {"state": "収集しました: " + text + "(失敗の理由は、本体のログにあります)", "tag": "ng"}
                 else:
                     update = {"state": "収集しました: " + text, "tag": "ok", "done": True}
+                    try:                                 # 確定した境目を、検出のチェック用の「正解」として残す
+                        block = file["blocks"][b]
+                        save_truth(library, file["path"], file["duration"], block["bounds"], block["keep"])
+                    except Exception as e:  # noqa: BLE001
+                        log(f"正解の記録は、残せませんでした: {type(e).__name__}: {e}")
                 self._queue.put(("block", n, b, update))
             text = (f"収集が終わりました。新しい CM {total['new']} 本 / 重複(回数だけ更新){total['duplicate']} 本"
                     + (f" / 失敗 {total['ng']} 本" if total["ng"] else "") + ("(途中で中止しました)" if self._stop else ""))
