@@ -61,7 +61,7 @@ import tempfile
 import threading
 
 PLUGIN_API_VERSION = 1
-PLUGIN_VERSION = "2026.12.01.6"
+PLUGIN_VERSION = "2026.12.01.7"
 
 MENU_LABEL = "CMを収集する..."
 LOG_PREFIX = "[CM収集] "
@@ -79,7 +79,7 @@ SILENCE_MIN_SEC = 0.25       # この秒数つづいたら「音の途切れ」
 CUT_NEAR_SILENCE = 0.35      # 音の途切れの前後この秒数にあるカットを、その途切れの「境目」とみなす
 GRID_SEC = 5.0               # CM の長さの目安(この倍数)
 GRID_TOLERANCE = 0.4         # 目安からのずれを、この秒数まで許す
-SEGMENT_MAX_SEC = 95.0       # 1本の CM として見る、いちばん長い長さ
+SEGMENT_MAX_SEC = 65.0       # 1本の CM として見る、いちばん長い長さ
 BLOCK_MIN_SEGMENTS = 2       # この本数より少ないつながりは、ブロックにしない
 BLOCK_MIN_SEC = 25.0         # これより短いつながりも、ブロックにしない
 SAME_AIRING_SEC = 2.0        # 同じ録画の、この秒数より近い所は「同じ1回の放送」とみなす(回数を2重に数えない)
@@ -929,7 +929,8 @@ LEGEND = ("水色 = 音の途切れ / 灰色の短い線 = 絵の切りかわり
 EDIT_HELP = ("境目(赤い線)はドラッグで動かせます。近くに絵の切りかわりがあれば、そこに吸いつきます(Shift を押しながらだと、吸いつきません)。\n"
              "何もない所をダブルクリックで境目を足し、境目をダブルクリック(または右クリック・Delete)で消します。"
              "← → で1コマずつ、Shift+← → で 0.5 秒ずつ動かせます。\n"
-             "分かれてしまった CM は、下の一覧で Ctrl か Shift を押しながら選んで「選んだ CM をつなげる」(または J キー)で、1本にできます。")
+             "分かれてしまった CM は、下の一覧で Ctrl か Shift を押しながら選んで「選んだ CM をつなげる」(または J キー)で、1本にできます。"
+             "CM ではないものは、一覧で選んで Delete で外せます。")
 
 
 def _make_window_classes(tk, ttk, messagebox, filedialog, simpledialog):
@@ -986,6 +987,7 @@ def _make_window_classes(tk, ttk, messagebox, filedialog, simpledialog):
             bottom = ttk.Frame(self, padding=(10, 8, 10, 10))
             bottom.pack(side=tk.BOTTOM, fill=tk.X)       # 先に置く(画面が低くても、ボタンが隠れないように)
             ttk.Button(bottom, text="選んだ CM をつなげる (J)", command=self._join).pack(side=tk.LEFT)
+            ttk.Button(bottom, text="CM ではないので外す (Delete)", command=self._remove_rows).pack(side=tk.LEFT, padx=(6, 0))
             ttk.Button(bottom, text="選んだ CM を 収集する / しない", command=self._toggle_keep).pack(side=tk.LEFT, padx=(6, 0))
             ttk.Button(bottom, text="一時フォルダを開く", command=self._open_tmp).pack(side=tk.LEFT, padx=(6, 0))
             ttk.Label(bottom, textvariable=self.status_var, foreground="#666666").pack(side=tk.LEFT, padx=(12, 0))
@@ -1025,6 +1027,7 @@ def _make_window_classes(tk, ttk, messagebox, filedialog, simpledialog):
             self.tree.tag_configure("odd", background="#ffeb9c")
             self.tree.bind("<<TreeviewSelect>>", lambda e: self._on_list_select())
             self.tree.bind("<Double-Button-1>", lambda e: self._toggle_keep())
+            self.tree.bind("<Delete>", lambda e: (self._remove_rows(), "break")[1])   # 一覧の上では、境目ではなく CM を外す
 
             self.canvas.bind("<Configure>", lambda e: self._redraw())
             self.canvas.bind("<Button-1>", self._on_press)
@@ -1290,6 +1293,36 @@ def _make_window_classes(tk, ttk, messagebox, filedialog, simpledialog):
             self._redraw()
             self._refresh_list()
             self._mark_rows(rows)
+
+        def _remove_rows(self):
+            """
+            一覧で選んだ CM を、ブロックから外す(CM ではなかったとき)。
+            ブロックの端にあるものは、ブロックをそこまで縮める。まん中にあるものは「収集しない」にする。
+            """
+            rows = self._chosen_rows()
+            if not rows:
+                self.status_var.set("先に、一覧で外したい CM を選んでください")
+                return
+            chosen = set(rows)
+            head = 0
+            while head in chosen and len(self.model.bounds) - head > 2:
+                head += 1                                 # 先頭から続けて選ばれている本数
+            tail, last = 0, len(self.model.keep) - 1
+            while last - tail in chosen and last - tail >= head and len(self.model.bounds) - head - tail > 2:
+                tail += 1                                 # 末尾から続けて選ばれている本数
+            middle = [row - head for row in rows if head <= row <= last - tail]
+            for _ in range(tail):
+                self.model.delete(len(self.model.bounds) - 1)
+            for _ in range(head):
+                self.model.delete(0)
+            for row in middle:
+                self.model.keep[row] = False
+            parts = ([f"{head + tail} 本を外しました"] if head + tail else []) + (
+                [f"{len(middle)} 本を「収集しない」にしました(まん中・最後の1本は、外せないので)"] if middle else [])
+            self.status_var.set(" / ".join(parts))
+            self.sel = 0 if self.model.bounds else None
+            self.view = self._full_view()
+            self._changed()
 
         def _join(self):
             """一覧で選んだ CM(いちばん上から、いちばん下まで)を、1本につなげる。あいだの境目を消す"""
