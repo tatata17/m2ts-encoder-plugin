@@ -30,7 +30,8 @@ m2ts-encoder のプラグイン: CM を収集する
   その CM の「放送された回数」と「最後に放送された日」だけを更新します。長さが違うもの(15秒版と30秒版)は、別の CM です。
 
 境目を直す画面でできること:
-  境目をドラッグで動かす(近くの絵の切りかわりに吸いつく)/ ダブルクリックで足す・消す / 「ここから5秒・10秒・15秒・30秒」で次の境目を置く /
+  境目をドラッグで動かす(近くの絵の切りかわりに吸いつく)/ ダブルクリックで足す・消す /
+  一覧で Ctrl・Shift を押しながら選んだ CM を1本につなげる / 「ここから5秒・10秒・15秒・30秒」で次の境目を置く /
   境目の直前・直後の絵を見る / 境目の前後2秒の音を聞く / CM ごとに「収集する・しない」を切りかえる。
   このとき見せる絵と音は、Windows の一時フォルダに作り、画面を閉じるときに消します(録画のあるフォルダには、何も作りません)。
   「一時フォルダを開く」で、その場所を開けます。
@@ -60,7 +61,7 @@ import tempfile
 import threading
 
 PLUGIN_API_VERSION = 1
-PLUGIN_VERSION = "2026.12.01.2"
+PLUGIN_VERSION = "2026.12.01.3"
 
 MENU_LABEL = "CMを収集する..."
 LOG_PREFIX = "[CM収集] "
@@ -423,11 +424,12 @@ _FRAME_FILTER = (f"bwdif=mode=send_frame:deint=interlaced,scale=trunc(iw*sar/2)*
                  f"scale='min({FRAME_MAX_WIDTH},iw)':-2")
 
 
-def grab_frame(ffmpeg, src, t, dst, width=None, deinterlace=False, timeout=60):
-    """時刻 t の画像を1枚、dst に書き出す(width を決めると、その幅に縮める)。できなければ CmError"""
-    vf = _FRAME_FILTER if width is None else (
+def grab_frame(ffmpeg, src, t, dst, width=None, deinterlace=False, timeout=60, height=None):
+    """時刻 t の画像を1枚、dst に書き出す(width か height を決めると、その大きさに縮める)。できなければ CmError"""
+    vf = _FRAME_FILTER if width is None and height is None else (
         ("bwdif=mode=send_frame:deint=interlaced," if deinterlace else "")
-        + f"scale=trunc(iw*sar/2)*2:ih,setsar=1,scale={int(width)}:-2")
+        + "scale=trunc(iw*sar/2)*2:ih,setsar=1,"
+        + (f"scale=-2:{int(height)}" if height else f"scale={int(width)}:-2"))
     cmd = [ffmpeg, "-hide_banner", "-nostdin", "-y", "-loglevel", "error", "-ss", f"{max(0.0, t):.3f}", "-i", src,
            "-map", "0:v:0", "-frames:v", "1", "-vf", vf, "-q:v", "3", dst]
     try:
@@ -909,7 +911,8 @@ LEGEND = ("水色 = 音の途切れ / 灰色の短い線 = 絵の切りかわり
           "緑 = 5秒の倍数の長さ / 黄 = それ以外の長さ / 灰 = 収集しない / 下の紫 = 右上にロゴが出ている所(番組)")
 EDIT_HELP = ("境目(赤い線)はドラッグで動かせます。近くに絵の切りかわりがあれば、そこに吸いつきます(Shift を押しながらだと、吸いつきません)。\n"
              "何もない所をダブルクリックで境目を足し、境目をダブルクリック(または右クリック・Delete)で消します。"
-             "← → で1コマずつ、Shift+← → で 0.5 秒ずつ動かせます。")
+             "← → で1コマずつ、Shift+← → で 0.5 秒ずつ動かせます。\n"
+             "分かれてしまった CM は、下の一覧で Ctrl か Shift を押しながら選んで「選んだ CM をつなげる」(または J キー)で、1本にできます。")
 
 
 def _make_window_classes(tk, ttk, messagebox, filedialog, simpledialog):
@@ -920,7 +923,7 @@ def _make_window_classes(tk, ttk, messagebox, filedialog, simpledialog):
             super().__init__(owner)
             self.owner, self.file, self.ffmpeg, self.on_done = owner, file, ffmpeg, on_done
             self.title("CM の境目を直す - " + os.path.basename(file["path"]))
-            self.geometry("1080x780")
+            self.geometry("1080x800")
             self.minsize(900, 600)
             self.model = BlockModel(block["bounds"], file.get("cuts") or [], file["duration"], block.get("keep"))
             self.silences = file.get("silences") or []
@@ -965,7 +968,8 @@ def _make_window_classes(tk, ttk, messagebox, filedialog, simpledialog):
 
             bottom = ttk.Frame(self, padding=(10, 8, 10, 10))
             bottom.pack(side=tk.BOTTOM, fill=tk.X)       # 先に置く(画面が低くても、ボタンが隠れないように)
-            ttk.Button(bottom, text="選んだ CM を 収集する / しない", command=self._toggle_keep).pack(side=tk.LEFT)
+            ttk.Button(bottom, text="選んだ CM をつなげる (J)", command=self._join).pack(side=tk.LEFT)
+            ttk.Button(bottom, text="選んだ CM を 収集する / しない", command=self._toggle_keep).pack(side=tk.LEFT, padx=(6, 0))
             ttk.Button(bottom, text="一時フォルダを開く", command=self._open_tmp).pack(side=tk.LEFT, padx=(6, 0))
             ttk.Label(bottom, textvariable=self.status_var, foreground="#666666").pack(side=tk.LEFT, padx=(12, 0))
             ttk.Button(bottom, text="キャンセル", command=self._close).pack(side=tk.RIGHT)
@@ -989,7 +993,7 @@ def _make_window_classes(tk, ttk, messagebox, filedialog, simpledialog):
                 pass
             columns = (("no", "番号", 50), ("start", "始まり", 90), ("end", "終わり", 90), ("length", "長さ", 80),
                        ("keep", "収集", 110))
-            self.tree = ttk.Treeview(right, columns=[c[0] for c in columns], show="tree headings", selectmode="browse",
+            self.tree = ttk.Treeview(right, columns=[c[0] for c in columns], show="tree headings", selectmode="extended",
                                      style="CmCollector.Treeview")
             self.tree.heading("#0", text="絵(まん中)")
             self.tree.column("#0", width=120, anchor="w", stretch=False)
@@ -1016,6 +1020,8 @@ def _make_window_classes(tk, ttk, messagebox, filedialog, simpledialog):
             self.bind("<Shift-Left>", lambda e: self._nudge(-0.5))
             self.bind("<Shift-Right>", lambda e: self._nudge(0.5))
             self.bind("<Delete>", lambda e: self._delete_selected())
+            self.bind("<Key-j>", lambda e: self._join())
+            self.bind("<Key-J>", lambda e: self._join())
             self.bind("<Key-p>", lambda e: self._play())
             self.bind("<Key-P>", lambda e: self._play())
             self.bind("<Destroy>", self._on_destroy)
@@ -1254,15 +1260,39 @@ def _make_window_classes(tk, ttk, messagebox, filedialog, simpledialog):
                 self._show(self.model.bounds[index])
                 self._changed(list_too=False)
 
+        def _chosen_rows(self):
+            return sorted(int(row) for row in self.tree.selection() if int(row) < len(self.model.keep))
+
         def _toggle_keep(self):
-            chosen = self.tree.selection()
-            if not chosen:
+            rows = self._chosen_rows()
+            if not rows:
                 return
-            index = int(chosen[0])
-            if index < len(self.model.keep):
-                self.model.keep[index] = not self.model.keep[index]
-                self._redraw()
-                self._refresh_list()
+            value = not self.model.keep[rows[0]]          # いくつか選んでいるときは、先頭に合わせて、まとめて切りかえる
+            for index in rows:
+                self.model.keep[index] = value
+            self._redraw()
+            self._refresh_list()
+            self._mark_rows(rows)
+
+        def _join(self):
+            """一覧で選んだ CM(いちばん上から、いちばん下まで)を、1本につなげる。あいだの境目を消す"""
+            rows = self._chosen_rows()
+            if len(rows) < 2:
+                self.status_var.set("Ctrl か Shift を押しながら、つなげたい CM を2本以上選んでください")
+                return
+            first, last = rows[0], rows[-1]
+            for _ in range(last - first):
+                self.model.delete(first + 1)
+            self.status_var.set(f"{last - first + 1} 本を、1本につなげました")
+            self.sel = first
+            self._changed()
+
+        def _mark_rows(self, rows):
+            self._filling = True
+            try:
+                self.tree.selection_set([str(row) for row in rows if self.tree.exists(str(row))])
+            finally:
+                self._filling = False
 
         # ---- 絵と音(裏で作って、できたら画面に出す)
         def _ask_pair(self):
@@ -1317,7 +1347,7 @@ def _make_window_classes(tk, ttk, messagebox, filedialog, simpledialog):
                         self._results.put(("pair", token, before, after))
                     elif kind == "thumb":
                         path = self._new_file(".png")
-                        grab_frame(self.ffmpeg, self.file["path"], t, path, width=96, deinterlace=True)
+                        grab_frame(self.ffmpeg, self.file["path"], t, path, height=54, deinterlace=True)   # 行の高さに収める
                         self._results.put(("thumb", token, path))
                     elif kind == "audio":
                         if token != self._audio_token:
