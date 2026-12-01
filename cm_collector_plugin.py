@@ -61,7 +61,7 @@ import tempfile
 import threading
 
 PLUGIN_API_VERSION = 1
-PLUGIN_VERSION = "2026.12.01.5"
+PLUGIN_VERSION = "2026.12.01.6"
 
 MENU_LABEL = "CMを収集する..."
 LOG_PREFIX = "[CM収集] "
@@ -352,7 +352,7 @@ def find_blocks(candidates, absent=None):
     """
     境目の候補のうち、間隔が 5秒の倍数で続いている所を、CM のブロックとして取り出す。
     absent(ロゴが出ていない所)が分かっているときは、それも使う:
-      ・つながりの両端にある「ロゴが出ている部分」は、番組とみなして切り落とす
+      ・つながりの中の「ロゴが出ている部分」は、番組とみなして、そこで切る
       ・ロゴが消えているのに、間隔からは拾えなかった所も、両端に境目の候補があれば、ブロックにする
     戻り値: [{"start": 秒, "end": 秒, "bounds": [境目の時刻…(両端をふくむ)], "by": "間隔" / "ロゴ"}]
     """
@@ -370,15 +370,19 @@ def find_blocks(candidates, absent=None):
                 break
             chain.append(following)
             current = following
-        if absent is not None:
-            while len(chain) > 1 and absent_share(times[chain[0]], times[chain[1]], absent) < 0.5:
-                chain.pop(0)
-            while len(chain) > 1 and absent_share(times[chain[-2]], times[chain[-1]], absent) < 0.5:
-                chain.pop()
-        if len(chain) - 1 >= BLOCK_MIN_SEGMENTS and times[chain[-1]] - times[chain[0]] >= BLOCK_MIN_SEC:
-            used.update(chain)
-            bounds = [round(times[i], 3) for i in chain]
-            blocks.append({"start": bounds[0], "end": bounds[-1], "bounds": bounds, "by": "間隔"})
+        pieces = [chain]
+        if absent is not None:                           # ロゴが出ている部分(番組)で、つながりを切る(両端も、途中も)
+            pieces = [[chain[0]]]
+            for before, after in zip(chain, chain[1:]):
+                if absent_share(times[before], times[after], absent) < 0.5:
+                    pieces.append([after])
+                else:
+                    pieces[-1].append(after)
+        for piece in pieces:
+            if len(piece) - 1 >= BLOCK_MIN_SEGMENTS and times[piece[-1]] - times[piece[0]] >= BLOCK_MIN_SEC:
+                used.update(piece)
+                bounds = [round(times[i], 3) for i in piece]
+                blocks.append({"start": bounds[0], "end": bounds[-1], "bounds": bounds, "by": "間隔"})
     for a, b in absent or ():
         if not LOGO_BLOCK_SEC[0] <= b - a <= LOGO_BLOCK_SEC[1]:
             continue
