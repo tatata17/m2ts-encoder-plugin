@@ -61,7 +61,7 @@ import tempfile
 import threading
 
 PLUGIN_API_VERSION = 1
-PLUGIN_VERSION = "2026.12.01.3"
+PLUGIN_VERSION = "2026.12.01.4"
 
 MENU_LABEL = "CMを収集する..."
 LOG_PREFIX = "[CM収集] "
@@ -389,7 +389,15 @@ def find_blocks(candidates, absent=None):
         bounds = [round(t, 3) for t in times if head <= t <= tail]
         blocks.append({"start": bounds[0], "end": bounds[-1], "bounds": bounds, "by": "ロゴ"})
     blocks.sort(key=lambda block: block["start"])
-    return blocks
+    merged = []
+    for block in blocks:                                 # 重なっているブロックは、1つにまとめる(境目は、両方のものを合わせる)
+        if merged and block["start"] < merged[-1]["end"]:
+            last = merged[-1]
+            last["bounds"] = clean_bounds(last["bounds"] + block["bounds"], 0.0, float("inf"))
+            last["start"], last["end"] = last["bounds"][0], last["bounds"][-1]
+        else:
+            merged.append(block)
+    return merged
 
 
 def snap_time(t, cuts, limit=SNAP_SEC, strong_only=False):
