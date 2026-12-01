@@ -13,11 +13,16 @@ m2ts-encoder のプラグイン: CM を収集する
 探しかた(候補の出しかた):
   CM と CM の間は、黒い画面を挟まずに直接切りかわるのがふつうなので、黒い画面には頼りません。
   「音が途切れる所」と「絵が大きく切りかわる所(カット)」を拾い、その間隔が 5秒の倍数(5 / 10 / 15 / 30秒…)で
-  続いている所を、CM のブロックの候補にします。当たり外れがあるので、境目は必ず目で確かめてください。
+  続いている所を、CM のブロックの候補にします。
+  あわせて、画面の右上に出る局のロゴ(ウォーターマーク)も見ます。CM の間はロゴが消えるので、ロゴが出ている部分は
+  ブロックから外し、ロゴが消えている所は(間隔で拾えなくても)ブロックの候補にします。ロゴの無い局や、右上以外に出る局では、
+  自動で「見分けられない」と判断して、音と絵の切りかわりだけで探します。
+  当たり外れがあるので、境目は必ず目で確かめてください。
 
 1本の CM の記録(CMライブラリ\\cm_長さ_番号\\ の中):
   01.jpg 〜 09.jpg … CM の中から、ほぼ等間隔に取り出した9枚の画像
-  info.json       … 長さ、元のファイル、番組名・チャンネル・放送日(分かるとき)、収集した日時、放送された回数など
+  info.json       … 長さ、元のファイル、番組名・チャンネル・放送日(分かるとき)、収集した日時、放送された回数、読み取った文字など
+  text.txt        … 画像から読み取った文字(文字認識が使えて、文字があったとき)
   clip.ts / .mkv  … CM の動画そのもの(設定でオンにしたとき。エンコードしなおさない切りぬきなので、頭が少し手前から始まることがあります)
 
 同じ CM をもう一度見つけたとき:
@@ -28,10 +33,13 @@ m2ts-encoder のプラグイン: CM を収集する
   境目をドラッグで動かす(近くの絵の切りかわりに吸いつく)/ ダブルクリックで足す・消す / 「ここから5秒・10秒・15秒・30秒」で次の境目を置く /
   境目の直前・直後の絵を見る / 境目の前後2秒の音を聞く / CM ごとに「収集する・しない」を切りかえる。
   このとき見せる絵と音は、Windows の一時フォルダに作り、画面を閉じるときに消します(録画のあるフォルダには、何も作りません)。
+  「一時フォルダを開く」で、その場所を開けます。
 
-まだ入っていないもの:
-  画像からの文字の読み取り(文字認識)は、この版には入っていません。info.json に「"ocr": "未実施"」と記録してあり、
-  あとから足せる形にしてあります。
+文字認識:
+  Tesseract(日本語のデータ jpn つき)が入っていれば、9枚の画像から文字を読んで、info.json と text.txt に残します。
+  入っていなければ、画像だけ記録して、info.json に「"ocr": "未実施"」と書いておきます。あとで Tesseract を入れてから
+  「文字認識をやり直す(未実施だけ)」を押すと、未実施の CM だけ読みなおします。
+  Tesseract は、PATH と、よくある入れ先(Program Files\\Tesseract-OCR など)から探します。別の所にあるときは、画面で場所を選べます。
 
 本体の内部の関数を借りています: find_ffmpeg / find_ffprobe(ffmpeg の場所を探す)、app.tree / app.row_data(本体の一覧で
 選んでいる行と、番組名・チャンネル・放送日)。
@@ -52,11 +60,12 @@ import tempfile
 import threading
 
 PLUGIN_API_VERSION = 1
-PLUGIN_VERSION = "2026.12.01.1"
+PLUGIN_VERSION = "2026.12.01.2"
 
 MENU_LABEL = "CMを収集する..."
 LOG_PREFIX = "[CM収集] "
 SETTING_LIBRARY, SETTING_CLIP = "plugin_cm_collector_library", "plugin_cm_collector_save_clip"
+SETTING_TESSERACT = "plugin_cm_collector_tesseract"
 EXTENSIONS = (".ts", ".m2ts", ".mts", ".mp4", ".mkv")
 INDEX_NAME = "index.json"
 _NO_WINDOW = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
@@ -73,6 +82,11 @@ SEGMENT_MAX_SEC = 95.0       # 1本の CM として見る、いちばん長い�
 BLOCK_MIN_SEGMENTS = 2       # この本数より少ないつながりは、ブロックにしない
 BLOCK_MIN_SEC = 25.0         # これより短いつながりも、ブロックにしない
 SAME_AIRING_SEC = 2.0        # 同じ録画の、この秒数より近い所は「同じ1回の放送」とみなす(回数を2重に数えない)
+LOGO_W, LOGO_H = 80, 45      # 右上のすみ(横 1/4 × 縦 1/5)を、この大きさに縮めて、1秒に1枚ずつ見る
+LOGO_EDGE_MIN = 16           # 「いつも同じ所にある線」とみなす、線の強さの下限(0〜255)
+LOGO_MIN_PIXELS = 12         # ロゴの線が、これより少ない点しか無ければ、ロゴは無いものとする
+LOGO_MIN_SEC = 8.0           # ロゴが消えている時間が、これより短いものは数えない
+LOGO_BLOCK_SEC = (25.0, 600.0)   # ロゴが消えている所を、そのままブロックの候補にするときの長さの範囲
 SNAP_SEC = 0.5               # 境目を動かすとき、この秒数より近くにカットがあれば、そこに吸いつける
 QUICK_LENGTHS = (5, 10, 15, 30)
 
@@ -80,6 +94,7 @@ QUICK_LENGTHS = (5, 10, 15, 30)
 FRAME_COUNT = 9
 FRAME_INSET = 0.06           # 両端から、長さのこの割合だけ内側に寄せて画像を取る(となりの CM の絵が入らないように)
 FRAME_MAX_WIDTH = 1280
+OCR_WIDTH = 1920             # 文字を読むときは、画像を白黒にして、この幅に広げてから読む
 HASH_W, HASH_H = 9, 8        # 指紋を作るときの、小さな白黒画像の大きさ(横にとなり合う明るさを比べて、64ビットにする)
 SAME_FRAME_DISTANCE = 12     # 指紋の違いがこのビット数以下なら「同じ絵」
 SAME_FRAMES_NEEDED = 6       # 9枚のうち、これだけ「同じ絵」なら「同じ CM」
@@ -189,36 +204,114 @@ def parse_detection(lines, duration):
 
 
 def detect(ffmpeg, path, duration, progress=lambda f: None, should_stop=lambda: False, on_process=lambda p: None):
-    """録画を1回読んで、音の途切れとカットを拾う。戻り値: (途切れの一覧, カットの一覧)"""
-    graph = (f"[0:v:0]scale=160:90,select='gt(scene,{SCENE_MIN})',metadata=print[v];"
+    """
+    録画を1回読んで、音の途切れ・カット・右上のすみの絵(1秒に1枚。線だけにしたもの)を拾う。
+    戻り値: (途切れの一覧, カットの一覧, すみの絵の一覧)
+    """
+    graph = (f"[0:v:0]split=2[v1][v2];[v1]scale=160:90,select='gt(scene,{SCENE_MIN})',metadata=print[v];"
+             f"[v2]fps=1,crop=iw/4:ih/5:iw*3/4:0,scale={LOGO_W}:{LOGO_H}:flags=area,format=gray,sobel[l];"
              f"[0:a:0]silencedetect=noise={SILENCE_DB}dB:d={SILENCE_MIN_SEC}[a]")
-    cmd = [ffmpeg, "-hide_banner", "-nostdin", "-nostats", "-progress", "pipe:1", "-fflags", "+discardcorrupt",
-           "-i", path, "-filter_complex", graph, "-map", "[v]", "-f", "null", "-", "-map", "[a]", "-f", "null", "-"]
-    lines = []
+    cmd = [ffmpeg, "-hide_banner", "-nostdin", "-nostats", "-progress", "pipe:2", "-fflags", "+discardcorrupt",
+           "-i", path, "-filter_complex", graph, "-map", "[v]", "-f", "null", "-", "-map", "[a]", "-f", "null", "-",
+           "-map", "[l]", "-f", "rawvideo", "pipe:1"]
+    lines, corners = [], []
     proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                             creationflags=_NO_WINDOW)
     on_process(proc)
-    reader = threading.Thread(target=lambda: lines.extend(
-        raw.decode("utf-8", errors="replace").rstrip() for raw in proc.stderr), daemon=True)
+
+    def read_log():
+        for raw in proc.stderr:
+            text = raw.decode("utf-8", errors="replace").rstrip()
+            if text.startswith("out_time_ms="):
+                try:
+                    if duration > 0:
+                        progress(min(1.0, int(text.split("=", 1)[1]) / 1_000_000 / duration))
+                except ValueError:
+                    pass
+            elif "=" not in text[:24] or "silence_" in text or "lavfi" in text or "pts_time" in text:
+                lines.append(text)                       # 進みぐあいの行(名前=値)は、ためない
+    reader = threading.Thread(target=read_log, daemon=True)
     reader.start()
-    for raw in proc.stdout:
+    size = LOGO_W * LOGO_H
+    while True:
         if should_stop():
             proc.kill()
             break
-        text = raw.decode("ascii", errors="replace").strip()
-        if text.startswith("out_time_ms=") and duration > 0:
-            try:
-                progress(min(1.0, int(text.split("=", 1)[1]) / 1_000_000 / duration))
-            except ValueError:
-                pass
+        frame = proc.stdout.read(size)
+        if len(frame) < size:
+            break
+        corners.append(frame)
     proc.wait()
     reader.join(timeout=10)
     if should_stop():
         raise CmError("中止しました")
     if proc.returncode != 0:
-        tail = [x for x in lines if x and "silence_" not in x and "Parsed_metadata" not in x][-3:]
+        tail = [x for x in lines if x and "silence_" not in x and "Parsed_metadata" not in x and "lavfi" not in x][-3:]
         raise CmError("ffmpeg が失敗しました: " + (" / ".join(tail) or f"終了コード {proc.returncode}"))
-    return parse_detection(lines, duration)
+    silences, cuts = parse_detection(lines, duration)
+    return silences, cuts, corners
+
+
+def logo_absent(corners):
+    """
+    右上のすみの絵(1秒に1枚)から、「局のロゴが出ていない所」を探す。CM の間は、ふつうロゴが消えるので、手がかりになる。
+    しくみ: 録画ぜんたいで平均すると、動く絵の線は薄まり、いつも同じ所にあるロゴの線だけが残る。その線が、1枚ごとにあるかどうかを見る。
+    戻り値: [(始まり, 終わり)…](秒)。ロゴが見分けられないとき(ロゴの無い局・ずっと出ている・ずっと無い)は None
+    """
+    count, size = len(corners), LOGO_W * LOGO_H
+    if count < 60:
+        return None
+    total = [0] * size
+    for frame in corners:
+        total = [a + b for a, b in zip(total, frame)]
+    mean = [value / count for value in total]
+    floor = max(LOGO_EDGE_MIN, sorted(mean)[size // 2] * 3)
+    strongest = sorted(range(size), key=mean.__getitem__, reverse=True)[:size * 4 // 100]
+    mask = [i for i in strongest if mean[i] >= floor]
+    if len(mask) < LOGO_MIN_PIXELS:
+        return None
+    scores = [sum(frame[i] for i in mask) / len(mask) for frame in corners]
+    smooth = [sorted(scores[max(0, i - 2):i + 3])[len(scores[max(0, i - 2):i + 3]) // 2] for i in range(count)]
+    # 2つの山(ロゴあり / なし)に分ける境(大津の方法)
+    histogram = [0] * 256
+    for value in smooth:
+        histogram[min(255, int(value))] += 1
+    all_sum = sum(i * h for i, h in enumerate(histogram))
+    best, threshold, below, below_sum = -1.0, 0, 0, 0
+    for i in range(256):
+        below += histogram[i]
+        below_sum += i * histogram[i]
+        if below == 0 or below == count:
+            continue
+        gap = below_sum / below - (all_sum - below_sum) / (count - below)
+        spread = below * (count - below) * gap * gap
+        if spread > best:
+            best, threshold = spread, i + 1
+    low = [v for v in smooth if v < threshold]
+    high = [v for v in smooth if v >= threshold]
+    if len(low) < count * 0.02 or len(high) < count * 0.3 or sum(low) / len(low) > 0.5 * sum(high) / len(high):
+        return None                                      # 2つの山に、はっきり分かれない
+    runs, start = [], None
+    for i, value in enumerate(smooth + [threshold]):
+        if value < threshold and start is None:
+            start = i
+        elif value >= threshold and start is not None:
+            runs.append((max(0.0, start - 0.5), i - 0.5))
+            start = None
+    merged = []
+    for a, b in runs:
+        if merged and a - merged[-1][1] <= 3.0:
+            merged[-1] = (merged[-1][0], b)
+        else:
+            merged.append((a, b))
+    return [(a, b) for a, b in merged if b - a >= LOGO_MIN_SEC]
+
+
+def absent_share(start, end, absent):
+    """start〜end のうち、ロゴが出ていない時間の割合(0〜1)"""
+    if end <= start:
+        return 0.0
+    return sum(max(0.0, min(end, b) - max(start, a)) for a, b in absent) / (end - start)
 
 
 def boundary_candidates(silences, cuts):
@@ -252,10 +345,13 @@ def on_grid(gap):
     return abs(gap - GRID_SEC * round(gap / GRID_SEC)) <= GRID_TOLERANCE
 
 
-def find_blocks(candidates):
+def find_blocks(candidates, absent=None):
     """
     境目の候補のうち、間隔が 5秒の倍数で続いている所を、CM のブロックとして取り出す。
-    戻り値: [{"start": 秒, "end": 秒, "bounds": [境目の時刻…(両端をふくむ)]}]
+    absent(ロゴが出ていない所)が分かっているときは、それも使う:
+      ・つながりの両端にある「ロゴが出ている部分」は、番組とみなして切り落とす
+      ・ロゴが消えているのに、間隔からは拾えなかった所も、両端に境目の候補があれば、ブロックにする
+    戻り値: [{"start": 秒, "end": 秒, "bounds": [境目の時刻…(両端をふくむ)], "by": "間隔" / "ロゴ"}]
     """
     times = [c["time"] for c in candidates]
     used, blocks = set(), []
@@ -271,11 +367,27 @@ def find_blocks(candidates):
                 break
             chain.append(following)
             current = following
+        if absent is not None:
+            while len(chain) > 1 and absent_share(times[chain[0]], times[chain[1]], absent) < 0.5:
+                chain.pop(0)
+            while len(chain) > 1 and absent_share(times[chain[-2]], times[chain[-1]], absent) < 0.5:
+                chain.pop()
         if len(chain) - 1 >= BLOCK_MIN_SEGMENTS and times[chain[-1]] - times[chain[0]] >= BLOCK_MIN_SEC:
             used.update(chain)
             bounds = [round(times[i], 3) for i in chain]
-            blocks.append({"start": bounds[0], "end": bounds[-1], "bounds": bounds})
-    blocks.sort(key=lambda b: b["start"])
+            blocks.append({"start": bounds[0], "end": bounds[-1], "bounds": bounds, "by": "間隔"})
+    for a, b in absent or ():
+        if not LOGO_BLOCK_SEC[0] <= b - a <= LOGO_BLOCK_SEC[1]:
+            continue
+        if any(a < block["end"] and block["start"] < b for block in blocks):
+            continue
+        head = min((t for t in times if abs(t - a) <= 3.0), key=lambda t: abs(t - a), default=None)
+        tail = min((t for t in times if abs(t - b) <= 3.0), key=lambda t: abs(t - b), default=None)
+        if head is None or tail is None or tail - head < LOGO_BLOCK_SEC[0]:
+            continue                                     # 両端に、音の途切れ(境目の候補)が無い所は、暗い場面などかもしれない
+        bounds = [round(t, 3) for t in times if head <= t <= tail]
+        blocks.append({"start": bounds[0], "end": bounds[-1], "bounds": bounds, "by": "ロゴ"})
+    blocks.sort(key=lambda block: block["start"])
     return blocks
 
 
@@ -365,6 +477,131 @@ def same_cm(hashes_a, duration_a, hashes_b, duration_b):
     return same >= SAME_FRAMES_NEEDED
 
 
+# ----------------------------------------------------------------------
+# 文字認識(Tesseract が入っているときだけ)
+# ----------------------------------------------------------------------
+_CJK = "\u3040-\u30ff\u3400-\u9fff\uff10-\uff5a\uff66-\uff9f々〆ー"
+_CJK_GAP = re.compile(f"(?<=[{_CJK}])[ \u3000]+(?=[{_CJK}])")
+_WORD_CHAR = re.compile(f"[0-9A-Za-z{_CJK}]")
+
+
+def find_tesseract(saved=""):
+    """Tesseract の場所。設定で選んだもの → PATH → よくある入れ先、の順に探す。無ければ None"""
+    places = [saved or "", shutil.which("tesseract") or ""]
+    for variable in ("ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA"):
+        root = os.environ.get(variable)
+        if root:
+            places += [os.path.join(root, "Tesseract-OCR", "tesseract.exe"),
+                       os.path.join(root, "Programs", "Tesseract-OCR", "tesseract.exe")]
+    return next((place for place in places if place and os.path.isfile(place)), None)
+
+
+def ocr_setup(saved=""):
+    """
+    文字認識が使えるか調べる。戻り値: (使うときの設定 か None, 画面に出す文)
+    日本語のデータ(jpn)が入っているときだけ、使う。
+    """
+    exe = find_tesseract(saved)
+    if not exe:
+        return None, "文字認識: Tesseract が見つかりません(画像だけ記録します。入れたあとで「未実施だけやり直す」が使えます)"
+    try:
+        done = subprocess.run([exe, "--list-langs"], stdin=subprocess.DEVNULL, capture_output=True, timeout=20,
+                              creationflags=_NO_WINDOW)
+        names = set((done.stdout + b"\n" + done.stderr).decode("utf-8", errors="replace").split())
+    except Exception as e:  # noqa: BLE001
+        return None, f"文字認識: Tesseract を動かせませんでした({type(e).__name__}: {e})。画像だけ記録します"
+    if "jpn" not in names:
+        return None, "文字認識: Tesseract に日本語のデータ(jpn)が入っていません(画像だけ記録します)"
+    langs = "jpn+eng" if "eng" in names else "jpn"
+    return {"exe": exe, "langs": langs}, f"文字認識: 使えます(Tesseract・{'日本語と英語' if 'eng' in names else '日本語'})"
+
+
+def clean_ocr(texts):
+    """読み取った文(画像ごと)を、1つにまとめる。文字のあいだの空白を詰め、ごみらしい行と、同じ行のくり返しを捨てる"""
+    seen, result = set(), []
+    for text in texts:
+        for line in text.splitlines():
+            line = _CJK_GAP.sub("", line.strip())
+            letters = len(_WORD_CHAR.findall(line))
+            if letters < 2 or letters < len(line.replace(" ", "")) * 0.6:
+                continue
+            key = re.sub(r"\s+", "", line)
+            if key not in seen:
+                seen.add(key)
+                result.append(line)
+    return "\n".join(result)
+
+
+def ocr_folder(ocr, folder, should_stop=lambda: False):
+    """フォルダの中の 01.jpg〜09.jpg から文字を読む。戻り値: まとめた文(文字が無ければ空)。読めなければ CmError"""
+    texts = []
+    for number in range(1, FRAME_COUNT + 1):
+        image = os.path.join(folder, f"{number:02d}.jpg")
+        if not os.path.isfile(image):
+            continue
+        if should_stop():
+            raise CmError("中止しました")
+        try:
+            source, data = image, None
+            if ocr.get("ffmpeg"):                        # 白黒にして大きくしておくと、小さな字が読みやすくなる
+                big = subprocess.run([ocr["ffmpeg"], "-hide_banner", "-nostdin", "-loglevel", "error", "-i", image,
+                                      "-vf", f"scale={OCR_WIDTH}:-2:flags=lanczos,format=gray", "-frames:v", "1",
+                                      "-f", "image2pipe", "-c:v", "png", "-"],
+                                     stdin=subprocess.DEVNULL, capture_output=True, timeout=60, creationflags=_NO_WINDOW)
+                if big.returncode == 0 and big.stdout:
+                    source, data = "stdin", big.stdout
+            done = subprocess.run([ocr["exe"], source, "stdout", "-l", ocr["langs"], "--psm", "11"],
+                                  input=data, stdin=(subprocess.DEVNULL if data is None else None),
+                                  capture_output=True, timeout=120, creationflags=_NO_WINDOW)
+        except Exception as e:  # noqa: BLE001
+            raise CmError(f"文字を読めませんでした({type(e).__name__}: {e})")
+        if done.returncode != 0:
+            raise CmError("文字を読めませんでした: "
+                          + (done.stderr.decode("utf-8", errors="replace").strip().splitlines()[-1:] or ["理由は分かりません"])[0])
+        texts.append(done.stdout.decode("utf-8", errors="replace"))
+    if not texts:
+        raise CmError("画像がありません")
+    return clean_ocr(texts)
+
+
+def write_text(folder, text):
+    """読み取った文を text.txt に書く(文字が無ければ、ファイルは作らない)"""
+    path = os.path.join(folder, "text.txt")
+    if text:
+        with open(path, "w", encoding="utf-8-sig", newline="\r\n") as f:
+            f.write(text + "\n")
+    elif os.path.exists(path):
+        os.remove(path)
+
+
+def redo_ocr(library, ocr, log=lambda s: None, should_stop=lambda: False, progress=lambda f: None):
+    """文字認識が「未実施」の CM だけ、読みなおす。戻り値: {"done": 本数, "ng": 本数, "left": 残り}"""
+    index = load_index(library)
+    todo = [item for item in index["items"] if item.get("ocr") != "済み"]
+    counts = {"done": 0, "ng": 0, "left": 0}
+    for number, item in enumerate(todo, 1):
+        if should_stop():
+            counts["left"] = len(todo) - number + 1
+            break
+        folder = os.path.join(library, str(item.get("id")))
+        try:
+            text = ocr_folder(ocr, folder, should_stop)
+            write_text(folder, text)
+            item["ocr"], item["text"] = "済み", text
+            save_json(os.path.join(folder, "info.json"), item)
+            save_json(os.path.join(library, INDEX_NAME), index)
+            counts["done"] += 1
+            log(f"文字を読みました: {item.get('id')}({len(text)} 文字)")
+        except (CmError, OSError) as e:
+            if should_stop():
+                counts["left"] = len(todo) - number + 1
+                break
+            counts["ng"] += 1
+            log(f"文字を読めませんでした: {item.get('id')}: {e}")
+        progress(number / len(todo))
+    return counts
+
+
 def load_index(library):
     """CMライブラリの一覧(index.json)。無ければ空。壊れていたら CmError(上書きして消してしまわないように)"""
     path = os.path.join(library, INDEX_NAME)
@@ -413,11 +650,13 @@ def next_folder_name(library, duration):
     return prefix + f"{max(numbers) + 1:04d}"
 
 
-def collect_cm(ffmpeg, src, start, end, library, meta, save_clip=False, log=lambda s: None, should_stop=lambda: False):
+def collect_cm(ffmpeg, src, start, end, library, meta, save_clip=False, log=lambda s: None, should_stop=lambda: False,
+               ocr=None):
     """
     1本の CM(src の start〜end 秒)を、CMライブラリに記録する。
     戻り値: {"status": "new" / "duplicate", "id": フォルダの名前, "count": 放送された回数}
     同じ CM がすでにあれば、新しいフォルダは作らず、回数と最後の放送日だけを更新する。
+    ocr(ocr_setup の戻り値)があれば、新しい CM の画像から文字も読む。
     """
     duration = end - start
     if duration < 1.0:
@@ -470,6 +709,15 @@ def collect_cm(ffmpeg, src, start, end, library, meta, save_clip=False, log=lamb
         item = {"id": next_folder_name(library, duration), "duration": round(duration, 2),
                 "hashes": [f"{h:016x}" for h in hashes], "count": 1, "first_date": aired, "last_date": aired,
                 "ocr": "未実施", "text": "", "sources": [seen]}
+        if ocr:
+            try:
+                item["text"] = ocr_folder(ocr, work, should_stop)
+                item["ocr"] = "済み"
+                write_text(work, item["text"])
+            except CmError as e:
+                if should_stop():
+                    raise
+                log(f"文字認識は、できませんでした(画像だけ記録します。あとで「未実施だけやり直す」が使えます): {e}")
         save_json(os.path.join(work, "info.json"), item)
         os.rename(work, os.path.join(library, item["id"]))
         work = None
@@ -658,7 +906,7 @@ INTRO = ("録画から CM を見つけて、1本ずつ「CMライブラリ」に
 WRAP = 1040
 PAD = 14                       # 時間の帯の、左右の余白
 LEGEND = ("水色 = 音の途切れ / 灰色の短い線 = 絵の切りかわり(濃いほど大きい) / 赤い線 = 境目 / "
-          "緑 = 5秒の倍数の長さ / 黄 = それ以外の長さ / 灰 = 収集しない")
+          "緑 = 5秒の倍数の長さ / 黄 = それ以外の長さ / 灰 = 収集しない / 下の紫 = 右上にロゴが出ている所(番組)")
 EDIT_HELP = ("境目(赤い線)はドラッグで動かせます。近くに絵の切りかわりがあれば、そこに吸いつきます(Shift を押しながらだと、吸いつきません)。\n"
              "何もない所をダブルクリックで境目を足し、境目をダブルクリック(または右クリック・Delete)で消します。"
              "← → で1コマずつ、Shift+← → で 0.5 秒ずつ動かせます。")
@@ -672,17 +920,18 @@ def _make_window_classes(tk, ttk, messagebox, filedialog, simpledialog):
             super().__init__(owner)
             self.owner, self.file, self.ffmpeg, self.on_done = owner, file, ffmpeg, on_done
             self.title("CM の境目を直す - " + os.path.basename(file["path"]))
-            self.geometry("1080x760")
+            self.geometry("1080x780")
             self.minsize(900, 600)
             self.model = BlockModel(block["bounds"], file.get("cuts") or [], file["duration"], block.get("keep"))
             self.silences = file.get("silences") or []
+            self.logo_absent = file.get("logo_absent")   # None = ロゴは見分けられなかった
             self.sel = 0 if self.model.bounds else None
             self.view = self._full_view()
             self._drag = None
             self._closed = False
             self._filling = False
             self._jobs, self._results = queue.Queue(), queue.Queue()
-            self._pair_token, self._pair_after = 0, None
+            self._pair_token, self._pair_after, self._pair_files = 0, None, ()
             self._audio_token = 0
             self._images = {}                        # 画面に出している画像(持っていないと、消えてしまう)
             self._thumbs, self._thumb_asked, self._row_keys = {}, set(), []
@@ -692,10 +941,10 @@ def _make_window_classes(tk, ttk, messagebox, filedialog, simpledialog):
             self.status_var = tk.StringVar(value="")
 
             ttk.Label(self, padding=(10, 8, 10, 2), wraplength=WRAP, justify="left", text=EDIT_HELP).pack(fill=tk.X)
-            self.canvas = tk.Canvas(self, height=112, background="#ffffff", highlightthickness=1,
+            self.canvas = tk.Canvas(self, height=120, background="#ffffff", highlightthickness=1,
                                     highlightbackground="#999999")
             self.canvas.pack(fill=tk.X, padx=10, pady=(4, 0))
-            ttk.Label(self, padding=(10, 0), foreground="#666666", text=LEGEND).pack(fill=tk.X)
+            ttk.Label(self, padding=(10, 0), foreground="#666666", text=LEGEND, wraplength=WRAP, justify="left").pack(fill=tk.X)
 
             row = ttk.Frame(self, padding=(10, 6, 10, 0))
             row.pack(fill=tk.X)
@@ -714,15 +963,23 @@ def _make_window_classes(tk, ttk, messagebox, filedialog, simpledialog):
                 ttk.Button(row, text=f"ここから{seconds}秒", command=lambda s=seconds: self._quick(s)).pack(side=tk.LEFT, padx=(6, 0))
             ttk.Label(row, text="の所に、次の境目を置きます", foreground="#666666").pack(side=tk.LEFT, padx=(8, 0))
 
+            bottom = ttk.Frame(self, padding=(10, 8, 10, 10))
+            bottom.pack(side=tk.BOTTOM, fill=tk.X)       # 先に置く(画面が低くても、ボタンが隠れないように)
+            ttk.Button(bottom, text="選んだ CM を 収集する / しない", command=self._toggle_keep).pack(side=tk.LEFT)
+            ttk.Button(bottom, text="一時フォルダを開く", command=self._open_tmp).pack(side=tk.LEFT, padx=(6, 0))
+            ttk.Label(bottom, textvariable=self.status_var, foreground="#666666").pack(side=tk.LEFT, padx=(12, 0))
+            ttk.Button(bottom, text="キャンセル", command=self._close).pack(side=tk.RIGHT)
+            ttk.Button(bottom, text="この内容で確定する", command=self._confirm).pack(side=tk.RIGHT, padx=(0, 6))
+
             mid = ttk.Frame(self, padding=(10, 8, 10, 0))
             mid.pack(fill=tk.BOTH, expand=True)
             left = ttk.Frame(mid)
             left.pack(side=tk.LEFT, fill=tk.Y)
             ttk.Label(left, text="境目の直前の絵").pack(anchor="w")
-            self.before_label = ttk.Label(left, text="(境目を選ぶと、ここに出ます)", width=46, anchor="center")
+            self.before_label = ttk.Label(left, text="(境目を選ぶと、ここに出ます)", width=40, anchor="center")
             self.before_label.pack(anchor="w")
             ttk.Label(left, text="境目の直後の絵").pack(anchor="w", pady=(8, 0))
-            self.after_label = ttk.Label(left, text="", width=46, anchor="center")
+            self.after_label = ttk.Label(left, text="", width=40, anchor="center")
             self.after_label.pack(anchor="w")
             right = ttk.Frame(mid)
             right.pack(side=tk.LEFT, fill=tk.BOTH, expand=True, padx=(12, 0))
@@ -747,13 +1004,6 @@ def _make_window_classes(tk, ttk, messagebox, filedialog, simpledialog):
             self.tree.tag_configure("odd", background="#ffeb9c")
             self.tree.bind("<<TreeviewSelect>>", lambda e: self._on_list_select())
             self.tree.bind("<Double-Button-1>", lambda e: self._toggle_keep())
-
-            bottom = ttk.Frame(self, padding=(10, 8, 10, 10))
-            bottom.pack(fill=tk.X)
-            ttk.Button(bottom, text="選んだ CM を 収集する / しない", command=self._toggle_keep).pack(side=tk.LEFT)
-            ttk.Label(bottom, textvariable=self.status_var, foreground="#666666").pack(side=tk.LEFT, padx=(12, 0))
-            ttk.Button(bottom, text="キャンセル", command=self._close).pack(side=tk.RIGHT)
-            ttk.Button(bottom, text="この内容で確定する", command=self._confirm).pack(side=tk.RIGHT, padx=(0, 6))
 
             self.canvas.bind("<Configure>", lambda e: self._redraw())
             self.canvas.bind("<Button-1>", self._on_press)
@@ -812,12 +1062,11 @@ def _make_window_classes(tk, ttk, messagebox, filedialog, simpledialog):
             c.delete("all")
             a, b = self.view
             span = max(0.001, b - a)
-            width = self._width()
             step = next((s for s in (1, 2, 5, 10, 30, 60, 120, 300, 600) if span / s <= 12), 1800)
             tick = -(-a // step) * step
             while tick <= b:
                 x = self._x(tick)
-                c.create_line(x, 16, x, 104, fill="#eeeeee")
+                c.create_line(x, 16, x, 112, fill="#eeeeee")
                 c.create_text(x, 8, text=time_text(tick), fill="#666666", font=("TkDefaultFont", 8))
                 tick += step
             for start, end in self.silences:
@@ -828,6 +1077,12 @@ def _make_window_classes(tk, ttk, messagebox, filedialog, simpledialog):
                 if a <= t <= b:
                     strong = score >= SCENE_STRONG
                     c.create_line(self._x(t), 38 if strong else 44, self._x(t), 58, fill="#444444" if strong else "#aaaaaa")
+            if self.logo_absent is not None:
+                edge = a
+                for start, end in sorted(self.logo_absent) + [(b, b)]:
+                    if start > edge and edge < b:
+                        c.create_rectangle(self._x(edge), 101, self._x(min(start, b)), 107, fill="#9b7fd6", outline="")
+                    edge = max(edge, end)
             for number, seg in enumerate(self.model.segments(), 1):
                 if seg["end"] < a or seg["start"] > b:
                     continue
@@ -842,9 +1097,8 @@ def _make_window_classes(tk, ttk, messagebox, filedialog, simpledialog):
                     x = self._x(t)
                     chosen = i == self.sel
                     color = "#0050c8" if chosen else "#d00000"
-                    c.create_line(x, 18, x, 104, fill=color, width=3 if chosen else 2)
+                    c.create_line(x, 18, x, 112, fill=color, width=3 if chosen else 2)
                     c.create_polygon(x - 5, 16, x + 5, 16, x, 24, fill=color, outline="")
-            c.create_rectangle(1, 1, width - 1, 110, outline="")
 
         def _show(self, t):
             """t が帯の外なら、見える所まで帯を広げる"""
@@ -1034,6 +1288,13 @@ def _make_window_classes(tk, ttk, messagebox, filedialog, simpledialog):
             self.status_var.set("試聴の準備をしています...")
             self._jobs.put(("audio", self._audio_token, self.model.bounds[self.sel]))
 
+        def _open_tmp(self):
+            """絵と音を作っている一時フォルダを開く(画面を閉じると、フォルダごと消える)"""
+            try:
+                os.startfile(self._tmp)  # type: ignore[attr-defined]
+            except Exception as e:  # noqa: BLE001
+                self.status_var.set(f"開けませんでした({self._tmp}): {e}")
+
         def _new_file(self, ext):
             self._serial += 1
             return os.path.join(self._tmp, f"{self._serial:05d}{ext}")
@@ -1050,9 +1311,9 @@ def _make_window_classes(tk, ttk, messagebox, filedialog, simpledialog):
                         if token != self._pair_token:
                             continue                   # もう別の所を選んでいる
                         before, after = self._new_file(".png"), self._new_file(".png")
-                        grab_frame(self.ffmpeg, self.file["path"], max(0.0, t - 0.10), before, width=368, deinterlace=True)
+                        grab_frame(self.ffmpeg, self.file["path"], max(0.0, t - 0.10), before, width=320, deinterlace=True)
                         grab_frame(self.ffmpeg, self.file["path"], min(self.model.duration - 0.05, t + 0.07), after,
-                                   width=368, deinterlace=True)
+                                   width=320, deinterlace=True)
                         self._results.put(("pair", token, before, after))
                     elif kind == "thumb":
                         path = self._new_file(".png")
@@ -1104,11 +1365,13 @@ def _make_window_classes(tk, ttk, messagebox, filedialog, simpledialog):
                             self._images["after"] = tk.PhotoImage(master=self, file=after)
                             self.before_label.configure(image=self._images["before"], text="", width=0)
                             self.after_label.configure(image=self._images["after"], text="", width=0)
-                        self._forget(before, after)
+                            self._forget(*self._pair_files)      # 前の境目の絵は消す(いまの絵は、フォルダに残す)
+                            self._pair_files = (before, after)
+                        else:
+                            self._forget(before, after)
                     elif kind == "thumb":
                         key, path = rest
                         self._thumbs[key] = tk.PhotoImage(master=self, file=path)
-                        self._forget(path)
                         for row, row_key in enumerate(self._row_keys):
                             if row_key == key and self.tree.exists(str(row)):
                                 self.tree.item(str(row), image=self._thumbs[key])
@@ -1126,7 +1389,7 @@ def _make_window_classes(tk, ttk, messagebox, filedialog, simpledialog):
 
         @staticmethod
         def _forget(*paths):
-            for path in paths:                           # 読みこみ終わった絵のファイルは、すぐ消す
+            for path in paths:
                 try:
                     os.remove(path)
                 except OSError:
@@ -1180,7 +1443,7 @@ def _make_window_classes(tk, ttk, messagebox, filedialog, simpledialog):
             super().__init__(host.app)
             self.host, self.app_module = host, app_module
             self.title(WINDOW_TITLE)
-            self.geometry("1100x640")
+            self.geometry("1100x680")
             self.minsize(900, 440)
             self._queue = queue.Queue()
             self._worker = None                    # 本体は、閉じるときにこの2つ(_worker / _request_stop)を見る
@@ -1205,6 +1468,17 @@ def _make_window_classes(tk, ttk, messagebox, filedialog, simpledialog):
             options.pack(fill=tk.X)
             ttk.Checkbutton(options, text="CM の動画も残す(エンコードしなおさない切りぬき。頭が少し手前から始まることがあります)",
                             variable=self.clip_var).pack(side=tk.LEFT)
+
+            options = ttk.Frame(self, padding=(10, 2))
+            options.pack(fill=tk.X)
+            self.ocr = None
+            self.ocr_var = tk.StringVar(value="")
+            ttk.Label(options, textvariable=self.ocr_var).pack(side=tk.LEFT)
+            self.ocr_redo_button = ttk.Button(options, text="文字認識をやり直す(未実施だけ)", command=self._start_ocr)
+            self.ocr_redo_button.pack(side=tk.RIGHT)
+            self.ocr_pick_button = ttk.Button(options, text="Tesseract の場所を選ぶ...", command=self._choose_tesseract)
+            self.ocr_pick_button.pack(side=tk.RIGHT, padx=(0, 6))
+            self._check_ocr()
 
             mid = ttk.Frame(self, padding=(10, 4))
             mid.pack(fill=tk.BOTH, expand=True)
@@ -1296,6 +1570,8 @@ def _make_window_classes(tk, ttk, messagebox, filedialog, simpledialog):
             enable(self.manual_button, not busy and n is not None)
             enable(self.collect_button, not busy and bool(self._ready_blocks()))
             enable(self.stop_button, busy)
+            enable(self.ocr_pick_button, not busy)
+            enable(self.ocr_redo_button, not busy and self.ocr is not None)
 
         def _refresh_file(self, n, keep_selection=None):
             file = self.files[n]
@@ -1421,6 +1697,55 @@ def _make_window_classes(tk, ttk, messagebox, filedialog, simpledialog):
             except Exception:  # noqa: BLE001
                 pass
 
+        # ---- 文字認識
+        def _check_ocr(self):
+            self.ocr, text = ocr_setup(str(self.host.settings.get(SETTING_TESSERACT, "") or ""))
+            self.ocr_var.set(text)
+
+        def _choose_tesseract(self):
+            chosen = filedialog.askopenfilename(parent=self, title="tesseract.exe を選ぶ",
+                                                filetypes=[("Tesseract", "tesseract.exe tesseract"), ("すべてのファイル", "*.*")])
+            if chosen:
+                self.host.settings[SETTING_TESSERACT] = os.path.normpath(chosen)
+                try:
+                    self.host.save_settings()
+                except Exception:  # noqa: BLE001
+                    pass
+                self._check_ocr()
+                self._update_buttons()
+
+        def _start_ocr(self):
+            if self._busy():
+                return
+            self._check_ocr()
+            library = self.library_var.get().strip()
+            if self.ocr is None or not library or not os.path.isdir(library):
+                messagebox.showinfo(WINDOW_TITLE, "CMライブラリのフォルダが無いか、文字認識が使えません。", parent=self)
+                return
+            self._stop = False
+            self._worker = threading.Thread(target=self._work_ocr, args=(os.path.abspath(library), dict(self.ocr, ffmpeg=find_tool(self.app_module, "ffmpeg"))),
+                                            daemon=True)
+            self._worker.start()
+            self._update_buttons()
+
+        def _work_ocr(self, library, ocr):
+            self._queue.put(("status", "文字認識が未実施の CM を、読みなおしています..."))
+            self._queue.put(("progress", 0.0))
+            try:
+                counts = redo_ocr(library, ocr, log=lambda line: self.host.log(LOG_PREFIX + line),
+                                  should_stop=lambda: self._stop, progress=lambda f: self._queue.put(("progress", f)))
+                if not (counts["done"] or counts["ng"] or counts["left"]):
+                    text = "文字認識が未実施の CM は、ありませんでした"
+                else:
+                    text = (f"文字認識が終わりました。読んだ CM {counts['done']} 本" + (f" / 失敗 {counts['ng']} 本" if counts["ng"] else "")
+                            + (f"(途中で中止しました。残り {counts['left']} 本)" if counts["left"] else ""))
+            except CmError as e:
+                text = "文字認識は、できませんでした: " + str(e)
+            except Exception as e:  # noqa: BLE001
+                text = f"文字認識は、できませんでした: {type(e).__name__}: {e}"
+            self._queue.put(("status", text))
+            self.host.log(LOG_PREFIX + text)
+
         def _tool(self, name):
             path = find_tool(self.app_module, name)
             if not path:
@@ -1458,16 +1783,21 @@ def _make_window_classes(tk, ttk, messagebox, filedialog, simpledialog):
                 self.host.log(LOG_PREFIX + f"探します: {path}")
                 try:
                     info = probe(ffprobe, path)
-                    silences, cuts = detect(ffmpeg, path, info["duration"],
+                    silences, cuts, corners = detect(ffmpeg, path, info["duration"],
                                             progress=lambda f: self._queue.put(("progress", f)),
                                             should_stop=lambda: self._stop,
                                             on_process=lambda proc: setattr(self, "_proc", proc))
                     candidates = boundary_candidates(silences, cuts)
-                    blocks = [new_block(b["start"], b["end"], [{"time": t} for t in b["bounds"]]) for b in find_blocks(candidates)]
+                    absent = logo_absent(corners)
+                    del corners
+                    blocks = [new_block(b["start"], b["end"], [{"time": t} for t in b["bounds"]])
+                              for b in find_blocks(candidates, absent)]
                     total = sum(len(b["keep"]) for b in blocks)
                     state = (f"CM らしい所が {len(blocks)} か所(あわせて {total} 本)見つかりました" if blocks
                              else "CM らしい所は、見つかりませんでした(「ブロックを手で足す」で、場所を決められます)")
+                    state += "。右上のロゴも手がかりにしました" if absent is not None else "。右上のロゴは見分けられませんでした"
                     update = {"duration": info["duration"], "silences": silences, "cuts": cuts, "candidates": candidates,
+                              "logo_absent": absent,
                               "blocks": blocks, "state": state, "tag": "", "detected": True}
                     found += len(blocks)
                 except CmError as e:
@@ -1586,13 +1916,15 @@ def _make_window_classes(tk, ttk, messagebox, filedialog, simpledialog):
             if not ffmpeg:
                 return
             self._save_options()
+            self._check_ocr()
             self._stop = False
             self._worker = threading.Thread(target=self._work_collect, daemon=True,
-                                            args=(todo, ffmpeg, library, bool(self.clip_var.get())))
+                                            args=(todo, ffmpeg, library, bool(self.clip_var.get()),
+                                                  dict(self.ocr, ffmpeg=ffmpeg) if self.ocr else None))
             self._worker.start()
             self._update_buttons()
 
-        def _work_collect(self, todo, ffmpeg, library, save_clip):
+        def _work_collect(self, todo, ffmpeg, library, save_clip, ocr):
             def log(line):
                 self.host.log(LOG_PREFIX + line)
             jobs = [(n, b, seg) for n, b in todo for seg in BlockModel(
@@ -1615,7 +1947,7 @@ def _make_window_classes(tk, ttk, messagebox, filedialog, simpledialog):
                                                f"{time_text(seg['start'])}〜({seg['end'] - seg['start']:.1f} 秒)"))
                     try:
                         result = collect_cm(ffmpeg, file["path"], seg["start"], seg["end"], library, meta,
-                                            save_clip=save_clip, log=log, should_stop=lambda: self._stop)
+                                            save_clip=save_clip, log=log, should_stop=lambda: self._stop, ocr=ocr)
                         counts[result["status"]] += 1
                     except CmError as e:
                         if self._stop:
