@@ -61,7 +61,7 @@ import tempfile
 import threading
 
 PLUGIN_API_VERSION = 1
-PLUGIN_VERSION = "2026.12.01.4"
+PLUGIN_VERSION = "2026.12.01.5"
 
 MENU_LABEL = "CMを収集する..."
 LOG_PREFIX = "[CM収集] "
@@ -88,6 +88,8 @@ LOGO_EDGE_MIN = 16           # 「いつも同じ所にある線」とみなす�
 LOGO_MIN_PIXELS = 12         # ロゴの線が、これより少ない点しか無ければ、ロゴは無いものとする
 LOGO_MIN_SEC = 8.0           # ロゴが消えている時間が、これより短いものは数えない
 LOGO_BLOCK_SEC = (25.0, 600.0)   # ロゴが消えている所を、そのままブロックの候補にするときの長さの範囲
+JOIN_GAP_SEC = 20.0          # となりのブロックとの間が、これより短ければ、1つのブロックにまとめる
+JOIN_GAP_LOGO_SEC = 45.0     # 間にロゴが出ていない(番組ではない)なら、ここまで離れていても、まとめる
 SNAP_SEC = 0.5               # 境目を動かすとき、この秒数より近くにカットがあれば、そこに吸いつける
 QUICK_LENGTHS = (5, 10, 15, 30)
 
@@ -390,8 +392,11 @@ def find_blocks(candidates, absent=None):
         blocks.append({"start": bounds[0], "end": bounds[-1], "bounds": bounds, "by": "ロゴ"})
     blocks.sort(key=lambda block: block["start"])
     merged = []
-    for block in blocks:                                 # 重なっているブロックは、1つにまとめる(境目は、両方のものを合わせる)
-        if merged and block["start"] < merged[-1]["end"]:
+    for block in blocks:        # 重なっている・すぐ近くにあるブロックは、1つにまとめる(境目は、両方のものを合わせる)
+        gap = block["start"] - merged[-1]["end"] if merged else None
+        if merged and (gap <= JOIN_GAP_SEC or (
+                absent is not None and gap <= JOIN_GAP_LOGO_SEC
+                and absent_share(merged[-1]["end"], block["start"], absent) >= 0.7)):
             last = merged[-1]
             last["bounds"] = clean_bounds(last["bounds"] + block["bounds"], 0.0, float("inf"))
             last["start"], last["end"] = last["bounds"][0], last["bounds"][-1]
