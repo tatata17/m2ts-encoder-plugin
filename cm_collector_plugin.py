@@ -68,7 +68,7 @@ import threading
 import time
 
 PLUGIN_API_VERSION = 1
-PLUGIN_VERSION = "2026.12.02.2"
+PLUGIN_VERSION = "2026.12.02.3"
 
 MENU_LABEL = "CMを収集する..."
 LOG_PREFIX = "[CM収集] "
@@ -2498,6 +2498,9 @@ def _make_window_classes(tk, ttk, messagebox, filedialog, simpledialog):
                 if not self._closed:
                     try:
                         self._update_buttons()
+                    except Exception:  # noqa: BLE001
+                        pass                             # ボタンの更新で失敗しても、次の回は動かす
+                    try:
                         self.after(150, self._poll)
                     except Exception:  # noqa: BLE001
                         pass                             # 画面がもう無い

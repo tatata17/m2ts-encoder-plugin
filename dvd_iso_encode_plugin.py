@@ -11,7 +11,10 @@ mkv / mp4 にします。ISO は、マウントも展開もせずに、そのま
   2. エンコードするタイトルにチェックを入れ、映像の処理を選ぶ
        ・エンコードする(しま消し)        … インターレースのしま模様を消して、本体で選んでいるエンコーダーでエンコード
        ・エンコードする(24コマに戻す)   … アニメ・映画向け。逆テレシネで、もとの 24 コマに戻してからエンコード
-       ・無変換で mkv に入れる           … エンコードせず、中身をそのまま mkv に移す(劣化なし・速い・大きいまま)
+                                           (NTSC の DVD だけ。PAL のときは、しま消しに切りかえて、そのことを出します)
+       ・無変換で mkv に入れる           … エンコードせず、映像と音声をそのまま mkv に移す(劣化なし・速い・大きいまま)。
+                                           例外が2つ: LPCM の音声は、mkv に入れられる形(FLAC。劣化なし)に入れかえます。
+                                           字幕は、DVD の色を付けるために、同じ形式のまま入れなおします
   3. 開始 … タイトルごとに1つのファイルにします(名前は「ISO の名前」。いくつも選んだときは「ISO の名前_T01」…)
 
 残すもの: 音声は全トラック(日本語・英語などの言語の名前つき)、チャプター、字幕(画像の字幕。mkv のときだけ。色は DVD の指定どおり)。
@@ -33,6 +36,7 @@ kill_process_tree(中止)、app._current_encoder()(設定のエンコーダー)�
 使い方: 「ツール」→「プラグインを更新...」から入れるか、プラグインフォルダにこのファイルを置いて、アプリを起動しなおします。
         「ツール」→「プラグイン」→「DVD の ISO をエンコードする...」を開きます。
 """
+import json
 import os
 import queue
 import re
@@ -44,7 +48,7 @@ import tempfile
 import threading
 
 PLUGIN_API_VERSION = 1
-PLUGIN_VERSION = "2026.12.02.1"
+PLUGIN_VERSION = "2026.12.02.2"
 
 MENU_LABEL = "DVD の ISO をエンコードする..."
 LOG_PREFIX = "[DVD] "
@@ -54,7 +58,7 @@ _NO_WINDOW = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
 
 MODE_DEINT, MODE_IVTC, MODE_COPY = "deint", "ivtc", "copy"
 MODE_LABELS = ((MODE_DEINT, "エンコードする(しま消し)"), (MODE_IVTC, "エンコードする(24コマに戻す。アニメ・映画向け)"),
-               (MODE_COPY, "無変換で mkv に入れる(劣化なし・大きいまま)"))
+               (MODE_COPY, "無変換で mkv に入れる(映像・音声はそのまま。大きいまま)"))
 DEFAULT_QP = 22                      # DVD は絵が小さいので、放送の録画より少し細かめ
 TITLE_MIN_SEC = 5.0                  # これより短いタイトル(ロゴ・注意書きなど)は、一覧に出さない
 PROBE_MIN, PROBE_MAX = 24 * 1024 * 1024, 600 * 1024 * 1024    # ffmpeg に、最初に調べさせる量(字幕が出てくる所まで)
@@ -75,7 +79,7 @@ def find_tool(app_module, name):
     if callable(finder):
         try:
             path = finder()
-            if path:
+            if path and (os.path.isfile(path) or shutil.which(path)):
                 return path
         except Exception:  # noqa: BLE001
             pass
@@ -241,16 +245,22 @@ def read_ranges(parts, ranges, should_stop=lambda: False, chunk=4 * 1024 * 1024)
                     position -= size
                     continue
                 if path not in handles:
-                    handles[path] = open(path, "rb")
+                    try:
+                        handles[path] = open(path, "rb")
+                    except OSError as e:
+                        raise DvdError(f"入力を読めませんでした({os.path.basename(path)}): {e}")
                 f = handles[path]
                 f.seek(start + position)
                 take = min(left, size - position)
                 while take > 0:
                     if should_stop():
                         return
-                    data = f.read(min(chunk, take))
+                    try:
+                        data = f.read(min(chunk, take))
+                    except OSError as e:
+                        raise DvdError(f"入力を読めませんでした({os.path.basename(path)}): {e}")
                     if not data:
-                        break
+                        raise DvdError(f"入力が途中で終わっています({os.path.basename(path)})。ファイルが欠けているかもしれません")
                     take -= len(data)
                     left -= len(data)
                     yield data
@@ -443,7 +453,7 @@ def probe_size(title, should_stop=lambda: False):
 def probe_streams(ffprobe, title, size, should_stop=lambda: False):
     """先頭の size バイトを ffprobe に流して、実際に入っているストリームを調べる。戻り値: [{"index", "id", "type", "codec"}…]"""
     cmd = [ffprobe, "-v", "error", "-probesize", str(size), "-analyzeduration", "600M", "-f", "mpeg", "-i", "pipe:0",
-           "-show_entries", "stream=index,id,codec_type,codec_name", "-of", "csv=p=0"]
+           "-show_entries", "stream=index,id,codec_type,codec_name", "-of", "json"]
     proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, creationflags=_NO_WINDOW)
     result = []
 
@@ -467,14 +477,16 @@ def probe_streams(ffprobe, title, size, should_stop=lambda: False):
     out = proc.stdout.read().decode("utf-8", errors="replace")
     proc.wait()
     feeder.join(timeout=10)
-    for line in out.splitlines():
-        parts = [p.strip() for p in line.split(",")]
-        if len(parts) >= 4:
-            # 並びは index, codec_name, codec_type, id
-            try:
-                result.append({"index": int(parts[0]), "codec": parts[1], "type": parts[2], "id": int(parts[3], 16)})
-            except ValueError:
-                continue
+    try:
+        listed = json.loads(out or "{}").get("streams", [])
+    except ValueError:
+        listed = []
+    for entry in listed:                                 # 名前つきで受けとる(並び順に頼らない)
+        try:
+            result.append({"index": int(entry["index"]), "codec": str(entry.get("codec_name") or ""),
+                           "type": str(entry.get("codec_type") or ""), "id": int(str(entry.get("id") or "0"), 16)})
+        except (KeyError, TypeError, ValueError):
+            continue
     if not any(s["type"] == "video" for s in result):
         raise DvdError("映像が見つかりませんでした(中身を読めないか、DVD の形ではありません)")
     return result
@@ -493,10 +505,45 @@ def chapter_text(chapters, duration):
     return "\n".join(lines) + "\n"
 
 
+def ivtc_usable(title):
+    """「24コマに戻す」が使えるか(NTSC だけ。PAL は、もともと 25コマで、戻すものが無い)"""
+    return title.get("standard") == "NTSC"
+
+
+def safe_name(name):
+    """ファイル名に使えない字を _ にし、Windows で困る形(末尾の . や空白、CON などの名前)をさける"""
+    name = re.sub(r'[\\/:*?"<>|\x00-\x1f]', "_", name).strip(" .")
+    if not name or name.split(".")[0].upper() in {"CON", "PRN", "AUX", "NUL", *(f"COM{i}" for i in range(1, 10)),
+                                                  *(f"LPT{i}" for i in range(1, 10))}:
+        name = "DVD_" + name
+    return name[:150]
+
+
+def title_bytes(title):
+    return sum(last - first + 1 for first, last in title["ranges"]) * SECTOR
+
+
+def check_output(folder, title, mode):
+    """出力先に書けるか・空きが足りそうかを、始める前に確かめる。だめなら DvdError"""
+    try:
+        handle, test = tempfile.mkstemp(prefix=".dvd_iso_", suffix=".tmp", dir=folder)
+        os.close(handle)
+        os.remove(test)
+    except OSError as e:
+        raise DvdError(f"出力先に書きこめません: {e}")
+    try:
+        free = shutil.disk_usage(folder).free
+    except OSError:
+        return
+    need = title_bytes(title) if mode == MODE_COPY else title_bytes(title) // 3      # エンコードするときは、目安
+    if free < need + 64 * 1024 * 1024:
+        raise DvdError(f"出力先の空きが足りません(空き {free // 1048576:,} MB / 必要な目安 {need // 1048576:,} MB)")
+
+
 def video_args(mode, title, encoder_args):
     if mode == MODE_COPY:
         return ["-c:v", "copy", "-aspect", title["aspect"]]
-    if mode == MODE_IVTC and title["standard"] == "NTSC":
+    if mode == MODE_IVTC and ivtc_usable(title):
         chain = "fieldmatch,bwdif=mode=send_frame:deint=interlaced,decimate"
     else:
         chain = "bwdif=mode=send_frame:deint=interlaced"
@@ -528,16 +575,22 @@ def encode_title(ffmpeg, ffprobe, title, dst, mode, encoder_args, to_aac=False, 
     by_id = {s["id"]: s for s in streams}
     video = next(s for s in streams if s["type"] == "video")
     audio = [(by_id[a["id"]], a) for a in title["audio"] if by_id.get(a["id"], {}).get("type") == "audio"]
-    if not audio:                                        # 目次と合わないときは、見つかった音声を、そのまま全部
-        audio = [(s, {"language": "und", "codec": s["codec"], "commentary": False}) for s in streams if s["type"] == "audio"]
+    matched = {stream["index"] for stream, _info in audio}
+    audio += [(s, {"language": "und", "codec": s["codec"], "commentary": False})     # 目次に無い・番号が合わない音声も、落とさない
+              for s in streams if s["type"] == "audio" and s["index"] not in matched]
+    if mode == MODE_IVTC and not ivtc_usable(title):
+        log("この DVD は PAL(25コマ)なので、「24コマに戻す」は使えません。しま消しでエンコードします")
     subs = [(by_id[x["id"]], x) for x in title["subs"] if by_id.get(x["id"], {}).get("type") == "subtitle"] \
         if container == "mkv" else []
     missing = len(title["subs"]) - len(subs) if container == "mkv" else 0
     if missing:
         log(f"字幕 {missing} 本は、見つからなかったので入れません(かなり後ろで初めて出てくる字幕は、拾えないことがあります)")
     handle, chapter_file = tempfile.mkstemp(prefix="dvd_iso_", suffix=".txt")
-    tmp = dst + ".part"
+    tmp, feed_error = None, []
     try:
+        # 作りかけの名前は、ほかと重ならないものにする(同じ名前の出力が、同時に走っても、ぶつからない)
+        part_handle, tmp = tempfile.mkstemp(prefix=os.path.basename(dst) + ".", suffix=".part", dir=os.path.dirname(dst) or ".")
+        os.close(part_handle)
         with os.fdopen(handle, "w", encoding="utf-8", newline="\n") as f:
             f.write(chapter_text(title["chapters"] if len(title["chapters"]) > 1 else [], title["duration"]))
         cmd = [ffmpeg, "-hide_banner", "-nostdin", "-y", "-nostats", "-progress", "pipe:1",
@@ -579,6 +632,8 @@ def encode_title(ffmpeg, ffprobe, title, dst, mode, encoder_args, to_aac=False, 
             try:
                 for data in read_ranges(title["parts"], title["ranges"], should_stop):
                     proc.stdin.write(data)
+            except DvdError as e:
+                feed_error.append(str(e))                 # ISO・VOB を読めなかった(あとで、理由として出す)
             except (OSError, ValueError):
                 pass                                      # ffmpeg が先に終わった・止められた
             finally:
@@ -587,8 +642,9 @@ def encode_title(ffmpeg, ffprobe, title, dst, mode, encoder_args, to_aac=False, 
                 except OSError:
                     pass
         threading.Thread(target=feed, daemon=True).start()
-        threading.Thread(target=lambda: errors.extend(
-            raw.decode("utf-8", errors="replace").rstrip() for raw in proc.stderr), daemon=True).start()
+        reader = threading.Thread(target=lambda: errors.extend(
+            raw.decode("utf-8", errors="replace").rstrip() for raw in proc.stderr), daemon=True)
+        reader.start()
         for raw in proc.stdout:
             if should_stop():
                 proc.kill()
@@ -600,8 +656,11 @@ def encode_title(ffmpeg, ffprobe, title, dst, mode, encoder_args, to_aac=False, 
                 except ValueError:
                     pass
         proc.wait()
+        reader.join(timeout=10)                           # エラーの文を、最後まで受けとってから見る
         if should_stop():
             raise DvdError("中止しました")
+        if feed_error:
+            raise DvdError(feed_error[0])
         if proc.returncode != 0 or not os.path.isfile(tmp) or os.path.getsize(tmp) == 0:
             tail = [x for x in errors if x.strip()][-3:]
             raise DvdError("ffmpeg が失敗しました: " + (" / ".join(tail) or f"終了コード {proc.returncode}"))
@@ -613,7 +672,7 @@ def encode_title(ffmpeg, ffprobe, title, dst, mode, encoder_args, to_aac=False, 
     finally:
         for leftover in (chapter_file, tmp):
             try:
-                if os.path.exists(leftover):
+                if leftover and os.path.exists(leftover):
                     os.remove(leftover)                   # 作りかけと、チャプターの一時ファイルは残さない
             except OSError:
                 pass
@@ -960,7 +1019,7 @@ def _make_window_class(tk, ttk, messagebox, filedialog):
                     break
                 source, title = self.sources[n], self.sources[n]["titles"][k]
                 name = source["name"] + (f"_T{title['number']:02d}" if per_source[n] > 1 else "")
-                name = re.sub(r'[\\/:*?"<>|]', "_", name).strip() or "DVD"
+                name = safe_name(name)
                 folder = out or (os.path.dirname(os.path.abspath(source["path"])) if os.path.isfile(source["path"])
                                  else os.path.dirname(os.path.abspath(source["path"].rstrip("\\/"))))
                 dst = os.path.join(folder, name + "." + container)
@@ -970,11 +1029,14 @@ def _make_window_class(tk, ttk, messagebox, filedialog):
                 self._queue.put(("progress", 0.0))
                 log(f"始めます: {source['path']} タイトル {title['number']} → {dst}")
                 try:
+                    check_output(folder, title, mode)
                     final = encode_title(ffmpeg, ffprobe, title, dst, mode, args, to_aac=to_aac, display_name=source["name"],
                                          progress=lambda f: self._queue.put(("progress", f)), log=log,
                                          should_stop=lambda: self._stop,
                                          on_process=lambda proc: setattr(self, "_proc", proc))
-                    update = {"state": "できました: " + os.path.basename(final), "tag": "ok", "done": True}
+                    update = {"state": "できました: " + os.path.basename(final)
+                              + ("(PAL なので、しま消しでエンコードしました)" if mode == MODE_IVTC and not ivtc_usable(title) else ""),
+                              "tag": "ok", "done": True}
                     done += 1
                 except DvdError as e:
                     if self._stop:                       # 中止は、失敗に数えない
@@ -1028,6 +1090,9 @@ def _make_window_class(tk, ttk, messagebox, filedialog):
                 if not self._closed:
                     try:
                         self._update_buttons()
+                    except Exception:  # noqa: BLE001
+                        pass                             # ボタンの更新で失敗しても、次の回は動かす
+                    try:
                         self.after(150, self._poll)
                     except Exception:  # noqa: BLE001
                         pass                             # 画面がもう無い

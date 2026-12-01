@@ -36,7 +36,7 @@ import sys
 import threading
 
 PLUGIN_API_VERSION = 1
-PLUGIN_VERSION = "2026.12.01.2"
+PLUGIN_VERSION = "2026.12.02.1"
 
 MENU_LABEL = "音声の並びを直す..."
 WINDOW_TITLE = "音声の並びを直す(MKV / MP4)"
@@ -559,6 +559,9 @@ def _make_window_class(tk, ttk, messagebox, filedialog):
                 if not self._closed:
                     try:
                         self._update_buttons()
+                    except Exception:  # noqa: BLE001
+                        pass                             # ボタンの更新で失敗しても、次の回は動かす
+                    try:
                         self.after(150, self._poll)
                     except Exception:  # noqa: BLE001
                         pass                             # 画面がもう無い
