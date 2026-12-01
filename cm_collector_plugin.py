@@ -61,7 +61,7 @@ import tempfile
 import threading
 
 PLUGIN_API_VERSION = 1
-PLUGIN_VERSION = "2026.12.01.7"
+PLUGIN_VERSION = "2026.12.01.8"
 
 MENU_LABEL = "CMを収集する..."
 LOG_PREFIX = "[CM収集] "
@@ -930,7 +930,7 @@ EDIT_HELP = ("境目(赤い線)はドラッグで動かせます。近くに絵�
              "何もない所をダブルクリックで境目を足し、境目をダブルクリック(または右クリック・Delete)で消します。"
              "← → で1コマずつ、Shift+← → で 0.5 秒ずつ動かせます。\n"
              "分かれてしまった CM は、下の一覧で Ctrl か Shift を押しながら選んで「選んだ CM をつなげる」(または J キー)で、1本にできます。"
-             "CM ではないものは、一覧で選んで Delete で外せます。")
+             "CM ではないものは、一覧で選んで Delete で外せます(どちらも、一覧の右クリックからも選べます)。")
 
 
 def _make_window_classes(tk, ttk, messagebox, filedialog, simpledialog):
@@ -1028,6 +1028,12 @@ def _make_window_classes(tk, ttk, messagebox, filedialog, simpledialog):
             self.tree.bind("<<TreeviewSelect>>", lambda e: self._on_list_select())
             self.tree.bind("<Double-Button-1>", lambda e: self._toggle_keep())
             self.tree.bind("<Delete>", lambda e: (self._remove_rows(), "break")[1])   # 一覧の上では、境目ではなく CM を外す
+            self.menu = tk.Menu(self, tearoff=0)
+            self.menu.add_command(label="選んだ CM をつなげる", command=self._join)
+            self.menu.add_command(label="CM ではないので外す", command=self._remove_rows)
+            self.menu.add_separator()
+            self.menu.add_command(label="収集する / しない を切りかえる", command=self._toggle_keep)
+            self.tree.bind("<Button-3>", self._on_list_menu)
 
             self.canvas.bind("<Configure>", lambda e: self._redraw())
             self.canvas.bind("<Button-1>", self._on_press)
@@ -1293,6 +1299,19 @@ def _make_window_classes(tk, ttk, messagebox, filedialog, simpledialog):
             self._redraw()
             self._refresh_list()
             self._mark_rows(rows)
+
+        def _on_list_menu(self, event):
+            """一覧の右クリックメニュー。選んでいない行の上で押したときは、その行だけを選びなおす"""
+            row = self.tree.identify_row(event.y)
+            if not row:
+                return
+            if row not in self.tree.selection():
+                self.tree.selection_set(row)
+            try:
+                self.menu.entryconfigure(0, state="normal" if len(self.tree.selection()) >= 2 else "disabled")
+                self.menu.tk_popup(event.x_root, event.y_root)
+            finally:
+                self.menu.grab_release()
 
         def _remove_rows(self):
             """

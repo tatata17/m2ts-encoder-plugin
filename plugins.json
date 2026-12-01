@@ -45,9 +45,9 @@
     {
       "file": "cm_collector_plugin.py",
       "title": "CMを収集する",
-      "version": "2026.12.01.7",
-      "sha256": "416c27df8ecd817374da1fe88e275ddeeba88f25a64f4168359bf6af7eae11c8",
-      "notes": "境目を直す画面: CM ではないものを、一覧で選んで Delete(または「CM ではないので外す」)で外せます。探すときに、65秒より長いものは1本の CM とみなさないようにしました"
+      "version": "2026.12.01.8",
+      "sha256": "71a49a63ce222ea511da1e7cba7e9c87fb59eafca8ed342ff53365135e006ba1",
+      "notes": "境目を直す画面: 一覧の右クリックから、つなげる・外す・収集する/しない を選べます"
     }
   ]
 }
