@@ -1,0 +1,1093 @@
+# -*- coding: utf-8 -*-
+"""
+m2ts-encoder のプラグイン: DVD の ISO をエンコードする
+
+DVD-Video の ISO ファイル(中に VIDEO_TS が入っているもの)や、VIDEO_TS フォルダから、タイトル(本編・特典など)を選んで、
+mkv / mp4 にします。ISO は、マウントも展開もせずに、そのまま読みます。元の ISO・フォルダは読むだけで、変更しません。
+
+流れ:
+  1. ISO(または VIDEO_TS フォルダ)を足す … 中のタイトルが、長さ・チャプター数・音声・字幕つきで一覧に出ます。
+     いちばん長いタイトル(ふつうは本編)に、最初からチェックが入ります。
+  2. エンコードするタイトルにチェックを入れ、映像の処理を選ぶ
+       ・エンコードする(しま消し)        … インターレースのしま模様を消して、本体で選んでいるエンコーダーでエンコード
+       ・エンコードする(24コマに戻す)   … アニメ・映画向け。逆テレシネで、もとの 24 コマに戻してからエンコード
+       ・無変換で mkv に入れる           … エンコードせず、中身をそのまま mkv に移す(劣化なし・速い・大きいまま)
+  3. 開始 … タイトルごとに1つのファイルにします(名前は「ISO の名前」。いくつも選んだときは「ISO の名前_T01」…)
+
+残すもの: 音声は全トラック(日本語・英語などの言語の名前つき)、チャプター、字幕(画像の字幕。mkv のときだけ。色は DVD の指定どおり)。
+縦横比は、DVD の指定(16:9 / 4:3)を、そのまま付けます(映像は引きのばさず、再生するときに正しい形になります)。
+
+できないもの:
+  ・コピーガード(CSS など)のかかった ISO は、読めません。中身が暗号化されているのを見つけたら、そのタイトルは「読めません」と出して、
+    手を付けません(ガードを外すことは、しません)。
+  ・マルチアングルのタイトルは、1つめのアングルだけを取り出します(うまく取り出せないことがあります)。
+  ・ブルーレイの ISO は、対象外です。
+
+しくみ: ISO の中の VIDEO_TS.IFO / VTS_xx_0.IFO(目次)を自前で読み、タイトルの映像が入っている場所(セクタ)だけを、
+        ffmpeg にそのまま流しこみます。チャプターの一覧だけ、Windows の一時フォルダに小さなファイルを作り、終わったら消します。
+
+本体の内部の関数を借りています: find_ffmpeg / find_ffprobe(ffmpeg の場所を探す)、encoder_video_args(映像エンコーダーの引数)、
+kill_process_tree(中止)、app._current_encoder()(設定のエンコーダー)。
+本体の更新のあとで動かなくなったら、まずここを疑ってください(借りられないときは、自前のやり方に切りかえます)。
+
+使い方: 「ツール」→「プラグインを更新...」から入れるか、プラグインフォルダにこのファイルを置いて、アプリを起動しなおします。
+        「ツール」→「プラグイン」→「DVD の ISO をエンコードする...」を開きます。
+"""
+import os
+import queue
+import re
+import shutil
+import struct
+import subprocess
+import sys
+import tempfile
+import threading
+
+PLUGIN_API_VERSION = 1
+PLUGIN_VERSION = "2026.12.02.1"
+
+MENU_LABEL = "DVD の ISO をエンコードする..."
+LOG_PREFIX = "[DVD] "
+SETTINGS_PREFIX = "plugin_dvd_iso_"
+SECTOR = 2048
+_NO_WINDOW = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
+
+MODE_DEINT, MODE_IVTC, MODE_COPY = "deint", "ivtc", "copy"
+MODE_LABELS = ((MODE_DEINT, "エンコードする(しま消し)"), (MODE_IVTC, "エンコードする(24コマに戻す。アニメ・映画向け)"),
+               (MODE_COPY, "無変換で mkv に入れる(劣化なし・大きいまま)"))
+DEFAULT_QP = 22                      # DVD は絵が小さいので、放送の録画より少し細かめ
+TITLE_MIN_SEC = 5.0                  # これより短いタイトル(ロゴ・注意書きなど)は、一覧に出さない
+PROBE_MIN, PROBE_MAX = 24 * 1024 * 1024, 600 * 1024 * 1024    # ffmpeg に、最初に調べさせる量(字幕が出てくる所まで)
+LANGUAGES = {"ja": "jpn", "en": "eng", "fr": "fra", "de": "deu", "es": "spa", "it": "ita", "zh": "zho", "ko": "kor",
+             "pt": "por", "ru": "rus", "nl": "nld", "sv": "swe", "th": "tha", "ar": "ara"}
+LANGUAGE_NAMES = {"jpn": "日本語", "eng": "英語", "fra": "フランス語", "deu": "ドイツ語", "spa": "スペイン語", "ita": "イタリア語",
+                  "zho": "中国語", "kor": "韓国語", "und": "言語の指定なし"}
+AUDIO_CODECS = {0: "AC3", 2: "MPEG", 3: "MPEG", 4: "LPCM", 6: "DTS"}
+
+
+class DvdError(Exception):
+    """処理できなかったときの理由(そのまま画面に出す文)"""
+
+
+def find_tool(app_module, name):
+    """ffmpeg / ffprobe の場所。本体と同じ探し方(アプリのフォルダ → PATH)を使い、だめなら PATH から探す"""
+    finder = getattr(app_module, "find_" + name, None)
+    if callable(finder):
+        try:
+            path = finder()
+            if path:
+                return path
+        except Exception:  # noqa: BLE001
+            pass
+    return shutil.which(name)
+
+
+def time_text(seconds):
+    whole = int(max(0.0, seconds))
+    if whole >= 3600:
+        return f"{whole // 3600}:{whole % 3600 // 60:02d}:{whole % 60:02d}"
+    return f"{whole // 60}:{whole % 60:02d}"
+
+
+# ----------------------------------------------------------------------
+# ISO・フォルダから、ファイルを取り出す
+# ----------------------------------------------------------------------
+class IsoSource:
+    """ISO ファイル。中の VIDEO_TS のファイルが、ISO の中のどこにあるか(場所と大きさ)を調べておく"""
+
+    def __init__(self, path):
+        self.path = path
+        self.name = os.path.splitext(os.path.basename(path))[0]
+        self.files = {}                    # "VTS_01_1.VOB" → (ISO の中での位置, 大きさ)
+        try:
+            with open(path, "rb") as f:
+                self._read_iso9660(f)
+                if "VIDEO_TS.IFO" not in self.files:
+                    self._scan(f)
+        except OSError as e:
+            raise DvdError(f"ISO を開けませんでした: {e}")
+        if "VIDEO_TS.IFO" not in self.files:
+            raise DvdError("DVD-Video の ISO ではないようです(VIDEO_TS.IFO が見つかりません)")
+
+    def _read_iso9660(self, f):
+        f.seek(16 * SECTOR)
+        head = f.read(SECTOR)
+        if len(head) < SECTOR or head[1:6] != b"CD001" or head[0] != 1:
+            return
+        for name, lba, size, is_dir in self._directory(f, *struct.unpack_from("<I4xI", head, 156 + 2)):
+            if is_dir and name == "VIDEO_TS":
+                for inner, inner_lba, inner_size, inner_dir in self._directory(f, lba, size):
+                    if not inner_dir:
+                        self.files[inner] = (inner_lba * SECTOR, inner_size)
+
+    @staticmethod
+    def _directory(f, lba, size):
+        f.seek(lba * SECTOR)
+        data = f.read(min(size, 4 * 1024 * 1024))
+        pos, result = 0, []
+        while pos < len(data):
+            length = data[pos]
+            if length == 0:                          # このセクタは終わり。次のセクタへ
+                pos = (pos // SECTOR + 1) * SECTOR
+                continue
+            record = data[pos:pos + length]
+            pos += length
+            if len(record) < 34:
+                break
+            name = record[33:33 + record[32]].decode("ascii", errors="replace").split(";")[0].rstrip(".").upper()
+            if name not in ("\x00", "\x01", ""):
+                result.append((name, struct.unpack_from("<I", record, 2)[0], struct.unpack_from("<I", record, 10)[0],
+                               bool(record[25] & 2)))
+        return result
+
+    def _scan(self, f):
+        """ISO9660 の目次が無い ISO(UDF だけ)のとき: 先頭のほうから、VIDEO_TS.IFO の印を探す"""
+        f.seek(0)
+        for sector in range(0, 64 * 1024 * 1024 // SECTOR):
+            block = f.read(SECTOR)
+            if len(block) < SECTOR:
+                return
+            if block[:12] == b"DVDVIDEO-VMG":
+                last = struct.unpack_from(">I", block, 0x1C)[0]         # VIDEO_TS.IFO の最後のセクタ
+                self.files["VIDEO_TS.IFO"] = (sector * SECTOR, (last + 1) * SECTOR)
+                self.vmg_sector = sector
+                return
+
+    def read(self, name):
+        if name not in self.files:
+            raise DvdError(f"{name} が見つかりません")
+        position, size = self.files[name]
+        with open(self.path, "rb") as f:
+            f.seek(position)
+            return f.read(size)
+
+    def title_set(self, vts, start_sector):
+        """
+        タイトルセット vts の目次(VTS_xx_0.IFO)と、本編の VOB(VTS_xx_1.VOB〜 をつないだもの)の場所。
+        戻り値: (IFO の中身, [(ファイル, その中での位置, 大きさ)…])
+        """
+        ifo_name = f"VTS_{vts:02d}_0.IFO"
+        if ifo_name in self.files:
+            ifo = self.read(ifo_name)
+            vobs = [self.files[n] for n in (f"VTS_{vts:02d}_{i}.VOB" for i in range(1, 10)) if n in self.files]
+            if not vobs:
+                raise DvdError(f"VTS_{vts:02d}_1.VOB が見つかりません")
+            return ifo, [(self.path, position, size) for position, size in vobs]
+        # 目次が無い ISO: VIDEO_TS.IFO に書いてある「タイトルセットの始まり」から、たどる
+        base = getattr(self, "vmg_sector", self.files["VIDEO_TS.IFO"][0] // SECTOR)
+        with open(self.path, "rb") as f:
+            for sector in (base + start_sector, start_sector):
+                f.seek(sector * SECTOR)
+                head = f.read(SECTOR)
+                if head[:12] == b"DVDVIDEO-VTS":
+                    ifo_last = struct.unpack_from(">I", head, 0x1C)[0]
+                    vts_last = struct.unpack_from(">I", head, 0x0C)[0]
+                    vob_start = struct.unpack_from(">I", head, 0xC4)[0]
+                    f.seek(sector * SECTOR)
+                    ifo = f.read((ifo_last + 1) * SECTOR)
+                    return ifo, [(self.path, (sector + vob_start) * SECTOR, (vts_last + 1 - vob_start) * SECTOR)]
+        raise DvdError(f"タイトルセット {vts} の目次が見つかりません")
+
+
+class FolderSource:
+    """VIDEO_TS フォルダ(または、その1つ上のフォルダ)"""
+
+    def __init__(self, path):
+        inner = os.path.join(path, "VIDEO_TS")
+        self.folder = inner if os.path.isdir(inner) else path
+        parent = os.path.dirname(os.path.abspath(self.folder)) if os.path.basename(self.folder).upper() == "VIDEO_TS" else self.folder
+        self.name = os.path.basename(os.path.abspath(parent)) or "DVD"
+        self.path = self.folder
+        try:
+            self.files = {n.upper(): os.path.join(self.folder, n) for n in os.listdir(self.folder)}
+        except OSError as e:
+            raise DvdError(f"フォルダを開けませんでした: {e}")
+        if "VIDEO_TS.IFO" not in self.files:
+            raise DvdError("VIDEO_TS フォルダではないようです(VIDEO_TS.IFO が見つかりません)")
+
+    def read(self, name):
+        if name not in self.files:
+            raise DvdError(f"{name} が見つかりません")
+        try:
+            with open(self.files[name], "rb") as f:
+                return f.read()
+        except OSError as e:
+            raise DvdError(f"{name} を読めませんでした: {e}")
+
+    def title_set(self, vts, start_sector):
+        ifo = self.read(f"VTS_{vts:02d}_0.IFO")
+        vobs = [self.files[n] for n in (f"VTS_{vts:02d}_{i}.VOB" for i in range(1, 10)) if n in self.files]
+        if not vobs:
+            raise DvdError(f"VTS_{vts:02d}_1.VOB が見つかりません")
+        return ifo, [(path, 0, os.path.getsize(path)) for path in vobs]
+
+
+def open_source(path):
+    return FolderSource(path) if os.path.isdir(path) else IsoSource(path)
+
+
+def read_ranges(parts, ranges, should_stop=lambda: False, chunk=4 * 1024 * 1024):
+    """
+    つないだ VOB(parts)の中の、セクタの範囲 ranges = [(始まり, 終わり(ふくむ))…] を、順に読んで返す(少しずつ)。
+    """
+    handles = {}
+    try:
+        for first, last in ranges:
+            position, left = first * SECTOR, (last - first + 1) * SECTOR
+            for path, start, size in parts:
+                if left <= 0:
+                    break
+                if position >= size:
+                    position -= size
+                    continue
+                if path not in handles:
+                    handles[path] = open(path, "rb")
+                f = handles[path]
+                f.seek(start + position)
+                take = min(left, size - position)
+                while take > 0:
+                    if should_stop():
+                        return
+                    data = f.read(min(chunk, take))
+                    if not data:
+                        break
+                    take -= len(data)
+                    left -= len(data)
+                    yield data
+                position = 0
+    finally:
+        for f in handles.values():
+            f.close()
+
+
+# ----------------------------------------------------------------------
+# 目次(IFO)を読む
+# ----------------------------------------------------------------------
+def _bcd(value):
+    return (value >> 4) * 10 + (value & 15)
+
+
+def _cell_seconds(raw):
+    """再生時間(4バイト。時・分・秒・コマ)を秒にする"""
+    hours, minutes, seconds, frames = _bcd(raw[0]), _bcd(raw[1]), _bcd(raw[2]), _bcd(raw[3] & 0x3F)
+    whole = hours * 3600 + minutes * 60 + seconds
+    if raw[3] >> 6 == 1:                              # 25コマ(PAL)
+        return whole + frames / 25
+    return (whole * 30 + frames) * 1001 / 30000       # 30コマ(NTSC)。時計より少しだけ遅く進む
+
+
+def _language(raw):
+    code = raw.decode("ascii", errors="ignore").strip("\x00 ").lower()
+    return LANGUAGES.get(code, "und")
+
+
+def _palette_rgb(entry):
+    """DVD の色(Y・Cr・Cb)を、RGB の 16進6桁にする"""
+    y, cr, cb = entry[1] - 16, entry[2] - 128, entry[3] - 128
+    rgb = (1.164 * y + 1.596 * cr, 1.164 * y - 0.813 * cr - 0.391 * cb, 1.164 * y + 2.018 * cb)
+    return "".join(f"{max(0, min(255, int(round(v)))):02x}" for v in rgb)
+
+
+def read_titles(source):
+    """
+    ディスクの中のタイトルの一覧。
+    戻り値: [{"number", "vts", "duration", "chapters": [始まりの秒…], "ranges": [(セクタ, セクタ)…], "parts": VOB の場所,
+              "audio": [{"id", "language", "codec", "channels"}…], "subs": [{"id", "language"}…], "palette": "色,色…",
+              "aspect": "16:9" / "4:3", "standard": "NTSC" / "PAL", "angles": 数, "note": 文}…]
+    """
+    vmg = source.read("VIDEO_TS.IFO")
+    if vmg[:12] != b"DVDVIDEO-VMG":
+        raise DvdError("VIDEO_TS.IFO の中身が、DVD-Video のものではありません")
+    table = struct.unpack_from(">I", vmg, 0xC4)[0] * SECTOR
+    count = struct.unpack_from(">H", vmg, table)[0]
+    sets, titles = {}, []
+    for number in range(1, count + 1):
+        entry = vmg[table + 8 + (number - 1) * 12: table + 8 + number * 12]
+        if len(entry) < 12:
+            break
+        angles, vts, ttn, start_sector = entry[1], entry[6], entry[7], struct.unpack_from(">I", entry, 8)[0]
+        try:
+            if vts not in sets:
+                sets[vts] = source.title_set(vts, start_sector)
+            ifo, parts = sets[vts]
+            title = _read_title(ifo, ttn)
+        except (DvdError, struct.error, IndexError) as e:
+            titles.append({"number": number, "vts": vts, "duration": 0.0, "error": str(e) or "目次を読めませんでした"})
+            continue
+        title.update({"number": number, "vts": vts, "parts": parts, "angles": angles})
+        if angles > 1:
+            title["note"] = f"マルチアングル({angles})。1つめだけを取り出します"
+        titles.append(title)
+    return titles
+
+
+def _read_title(ifo, ttn):
+    if ifo[:12] != b"DVDVIDEO-VTS":
+        raise DvdError("タイトルセットの目次の中身が、DVD-Video のものではありません")
+    video = ifo[0x200]
+    aspect = "16:9" if (video >> 2) & 3 == 3 else "4:3"
+    standard = "PAL" if (video >> 4) & 3 == 1 else "NTSC"
+    # このタイトルの、チャプターの一覧(どの PGC の、何番めのプログラムか)
+    ptt = struct.unpack_from(">I", ifo, 0xC8)[0] * SECTOR
+    ptt_count, ptt_end = struct.unpack_from(">H2xI", ifo, ptt)
+    if not 1 <= ttn <= ptt_count:
+        raise DvdError("タイトルの番号が、目次にありません")
+    begin = struct.unpack_from(">I", ifo, ptt + 8 + (ttn - 1) * 4)[0]
+    finish = struct.unpack_from(">I", ifo, ptt + 8 + ttn * 4)[0] if ttn < ptt_count else ptt_end + 1
+    parts_of_title = [struct.unpack_from(">HH", ifo, ptt + o) for o in range(begin, finish - 3, 4)]
+    pgci = struct.unpack_from(">I", ifo, 0xCC)[0] * SECTOR
+    pgc_count = struct.unpack_from(">H", ifo, pgci)[0]
+    order = []
+    for pgcn, _pgn in parts_of_title:
+        if pgcn not in order and 1 <= pgcn <= pgc_count:
+            order.append(pgcn)
+    if not order:
+        raise DvdError("タイトルの中身(PGC)が、目次にありません")
+    offset_of, program_start, ranges, total = {}, {}, [], 0.0
+    audio, subs, palette, skipped = None, None, "", False
+    for pgcn in order:
+        pgc = pgci + struct.unpack_from(">I", ifo, pgci + 8 + (pgcn - 1) * 8 + 4)[0]
+        programs, cells = ifo[pgc + 2], ifo[pgc + 3]
+        map_at, cell_at = struct.unpack_from(">H", ifo, pgc + 0xE6)[0], struct.unpack_from(">H", ifo, pgc + 0xE8)[0]
+        entry_cells = [ifo[pgc + map_at + i] for i in range(programs)] if map_at else []
+        offset_of[pgcn] = total
+        for cell in range(1, cells + 1):
+            if cell in entry_cells:
+                program_start[(pgcn, entry_cells.index(cell) + 1)] = total
+            raw = ifo[pgc + cell_at + (cell - 1) * 24: pgc + cell_at + cell * 24]
+            if len(raw) < 24:
+                break
+            if (raw[0] >> 4) & 3 == 1 and (raw[0] >> 6) & 3 != 1:      # アングルのかたまりの、2つめより後ろ
+                skipped = True
+                continue
+            total += _cell_seconds(raw[4:8])
+            first, last = struct.unpack_from(">I", raw, 8)[0], struct.unpack_from(">I", raw, 20)[0]
+            if ranges and ranges[-1][1] + 1 == first:
+                ranges[-1] = (ranges[-1][0], last)
+            else:
+                ranges.append((first, last))
+        if audio is None:                                # 音声・字幕・色は、最初の PGC のものを使う
+            audio, subs = [], []
+            audio_count = min(8, struct.unpack_from(">H", ifo, 0x202)[0])
+            for k in range(audio_count):
+                control = struct.unpack_from(">H", ifo, pgc + 0x0C + k * 2)[0]
+                if not control & 0x8000:
+                    continue
+                attr = ifo[0x204 + k * 8: 0x204 + k * 8 + 8]
+                codec = AUDIO_CODECS.get(attr[0] >> 5, "?")
+                stream = (control >> 8) & 7
+                wanted = {"AC3": 0x80, "DTS": 0x88, "LPCM": 0xA0, "MPEG": 0x1C0}.get(codec, 0x80) + stream
+                audio.append({"id": wanted, "codec": codec, "channels": (attr[1] & 7) + 1,
+                              "language": _language(attr[2:4]) if (attr[0] >> 2) & 3 == 1 else "und",
+                              "commentary": attr[5] in (3, 4)})
+            sub_count = min(32, struct.unpack_from(">H", ifo, 0x254)[0])
+            for k in range(sub_count):
+                control = struct.unpack_from(">I", ifo, pgc + 0x1C + k * 4)[0]
+                if not control & 0x80000000:
+                    continue
+                attr = ifo[0x256 + k * 6: 0x256 + k * 6 + 6]
+                stream = ((control >> 16) if aspect == "16:9" else (control >> 24)) & 0x1F
+                if not any(s["id"] == 0x20 + stream for s in subs):
+                    subs.append({"id": 0x20 + stream, "language": _language(attr[2:4]) if attr[0] & 3 == 1 else "und"})
+            palette = ",".join(_palette_rgb(ifo[pgc + 0xA4 + i * 4: pgc + 0xA4 + i * 4 + 4]) for i in range(16))
+    chapters = sorted({round(program_start[key], 3) for key in parts_of_title if key in program_start})
+    if not chapters or chapters[0] > 0.5:
+        chapters = [0.0] + chapters
+    title = {"duration": total, "chapters": chapters, "ranges": ranges, "audio": audio or [], "subs": subs or [],
+             "palette": palette, "aspect": aspect, "standard": standard}
+    if skipped:
+        title["note"] = "マルチアングル。1つめだけを取り出します"
+    return title
+
+
+def looks_scrambled(title, samples=24):
+    """中身が暗号化(コピーガード)されているか。ところどころのセクタを見て、暗号化の印が立っていれば True"""
+    sectors = sum(last - first + 1 for first, last in title["ranges"])
+    if sectors <= 0:
+        return False
+    wanted, seen = {int(sectors * i / samples) for i in range(samples)}, 0
+    for first, last in title["ranges"]:
+        for sector in range(first, last + 1):
+            if seen in wanted:
+                block = b"".join(read_ranges(title["parts"], [(sector, sector)]))
+                if len(block) >= 24 and block[:4] == b"\x00\x00\x01\xba" and block[14:17] == b"\x00\x00\x01" \
+                        and (block[17] == 0xBD or 0xC0 <= block[17] <= 0xEF) and (block[20] >> 4) & 3:
+                    return True
+            seen += 1
+            if seen > max(wanted):
+                return False
+    return False
+
+
+def probe_size(title, should_stop=lambda: False):
+    """
+    ffmpeg に、最初にどこまで調べさせるか(バイト数)。字幕は、最初に出てくる所まで読まないと、気づいてもらえないので、
+    字幕の1つめが出てくる所を探す。戻り値: (バイト数, 見つかった字幕の id の集まり)
+    """
+    wanted = {s["id"] for s in title["subs"]}
+    found, position, need = set(), 0, 0
+    if wanted:
+        for data in read_ranges(title["parts"], title["ranges"], should_stop):
+            for offset in range(0, len(data) - 23, SECTOR):
+                if data[offset + 17] == 0xBD and data[offset + 14:offset + 17] == b"\x00\x00\x01":
+                    at = offset + 23 + data[offset + 22]
+                    if at < len(data) and data[at] in wanted and data[at] not in found:
+                        found.add(data[at])
+                        need = position + offset
+            position += len(data)
+            if found == wanted or position >= PROBE_MAX:
+                break
+    return max(PROBE_MIN, min(PROBE_MAX, need + 8 * 1024 * 1024)), found
+
+
+def probe_streams(ffprobe, title, size, should_stop=lambda: False):
+    """先頭の size バイトを ffprobe に流して、実際に入っているストリームを調べる。戻り値: [{"index", "id", "type", "codec"}…]"""
+    cmd = [ffprobe, "-v", "error", "-probesize", str(size), "-analyzeduration", "600M", "-f", "mpeg", "-i", "pipe:0",
+           "-show_entries", "stream=index,id,codec_type,codec_name", "-of", "csv=p=0"]
+    proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, creationflags=_NO_WINDOW)
+    result = []
+
+    def feed():
+        sent = 0
+        try:
+            for data in read_ranges(title["parts"], title["ranges"], should_stop):
+                proc.stdin.write(data)
+                sent += len(data)
+                if sent >= size + 4 * 1024 * 1024:
+                    break
+        except (OSError, ValueError):
+            pass
+        finally:
+            try:
+                proc.stdin.close()
+            except OSError:
+                pass
+    feeder = threading.Thread(target=feed, daemon=True)
+    feeder.start()
+    out = proc.stdout.read().decode("utf-8", errors="replace")
+    proc.wait()
+    feeder.join(timeout=10)
+    for line in out.splitlines():
+        parts = [p.strip() for p in line.split(",")]
+        if len(parts) >= 4:
+            # 並びは index, codec_name, codec_type, id
+            try:
+                result.append({"index": int(parts[0]), "codec": parts[1], "type": parts[2], "id": int(parts[3], 16)})
+            except ValueError:
+                continue
+    if not any(s["type"] == "video" for s in result):
+        raise DvdError("映像が見つかりませんでした(中身を読めないか、DVD の形ではありません)")
+    return result
+
+
+# ----------------------------------------------------------------------
+# 1つのタイトルを、ファイルにする
+# ----------------------------------------------------------------------
+def chapter_text(chapters, duration):
+    """チャプターの一覧を、ffmpeg に渡す形(ffmetadata)にする"""
+    lines = [";FFMETADATA1"]
+    for number, start in enumerate(chapters, 1):
+        end = chapters[number] if number < len(chapters) else max(duration, start + 0.5)
+        lines += ["[CHAPTER]", "TIMEBASE=1/1000", f"START={int(start * 1000)}", f"END={int(end * 1000)}",
+                  f"title=チャプター {number}"]
+    return "\n".join(lines) + "\n"
+
+
+def video_args(mode, title, encoder_args):
+    if mode == MODE_COPY:
+        return ["-c:v", "copy", "-aspect", title["aspect"]]
+    if mode == MODE_IVTC and title["standard"] == "NTSC":
+        chain = "fieldmatch,bwdif=mode=send_frame:deint=interlaced,decimate"
+    else:
+        chain = "bwdif=mode=send_frame:deint=interlaced"
+    return ["-vf", chain, "-aspect", title["aspect"]] + list(encoder_args) + ["-pix_fmt", "yuv420p"]
+
+
+def unique_path(path):
+    """同じ名前のファイルがあれば、「名前 (2)」…にする(上書きしない)"""
+    if not os.path.exists(path):
+        return path
+    base, ext = os.path.splitext(path)
+    number = 2
+    while os.path.exists(f"{base} ({number}){ext}"):
+        number += 1
+    return f"{base} ({number}){ext}"
+
+
+def encode_title(ffmpeg, ffprobe, title, dst, mode, encoder_args, to_aac=False, display_name="",
+                 progress=lambda f: None, log=lambda s: None, should_stop=lambda: False, on_process=lambda p: None):
+    """
+    タイトル1つを dst(.mkv / .mp4)にする。できたファイルの場所を返す。できなければ DvdError。
+    作りかけは「名前.part」に書き、最後まで行ったときだけ、本当の名前にする。
+    """
+    container = "mp4" if dst.lower().endswith(".mp4") and mode != MODE_COPY else "mkv"
+    size, _found = probe_size(title, should_stop)
+    if should_stop():
+        raise DvdError("中止しました")
+    streams = probe_streams(ffprobe, title, size, should_stop)
+    by_id = {s["id"]: s for s in streams}
+    video = next(s for s in streams if s["type"] == "video")
+    audio = [(by_id[a["id"]], a) for a in title["audio"] if by_id.get(a["id"], {}).get("type") == "audio"]
+    if not audio:                                        # 目次と合わないときは、見つかった音声を、そのまま全部
+        audio = [(s, {"language": "und", "codec": s["codec"], "commentary": False}) for s in streams if s["type"] == "audio"]
+    subs = [(by_id[x["id"]], x) for x in title["subs"] if by_id.get(x["id"], {}).get("type") == "subtitle"] \
+        if container == "mkv" else []
+    missing = len(title["subs"]) - len(subs) if container == "mkv" else 0
+    if missing:
+        log(f"字幕 {missing} 本は、見つからなかったので入れません(かなり後ろで初めて出てくる字幕は、拾えないことがあります)")
+    handle, chapter_file = tempfile.mkstemp(prefix="dvd_iso_", suffix=".txt")
+    tmp = dst + ".part"
+    try:
+        with os.fdopen(handle, "w", encoding="utf-8", newline="\n") as f:
+            f.write(chapter_text(title["chapters"] if len(title["chapters"]) > 1 else [], title["duration"]))
+        cmd = [ffmpeg, "-hide_banner", "-nostdin", "-y", "-nostats", "-progress", "pipe:1",
+               "-probesize", str(size), "-analyzeduration", "600M", "-fflags", "+genpts"]
+        if subs:
+            cmd += ["-palette", title["palette"]]         # 字幕の色(DVD の目次に書いてある16色)
+        cmd += ["-f", "mpeg", "-i", "pipe:0", "-f", "ffmetadata", "-i", chapter_file,
+                "-map", f"0:{video['index']}"]
+        for stream, _info in audio + subs:
+            cmd += ["-map", f"0:{stream['index']}"]
+        cmd += ["-map_metadata", "-1", "-map_chapters", "1"] + video_args(mode, title, encoder_args)
+        for number, (stream, info) in enumerate(audio):
+            if to_aac and mode != MODE_COPY:
+                cmd += [f"-c:a:{number}", "aac", f"-b:a:{number}", "192k"]
+            elif stream["codec"].startswith("pcm"):       # DVD の LPCM は、そのままでは入れられないので、形だけ変える
+                cmd += [f"-c:a:{number}"] + (["flac"] if container == "mkv" else ["aac", f"-b:a:{number}", "256k"])
+            else:
+                cmd += [f"-c:a:{number}", "copy"]
+            cmd += [f"-metadata:s:a:{number}", f"language={info['language']}"]
+            if info.get("commentary"):
+                cmd += [f"-metadata:s:a:{number}", "title=コメンタリー"]
+        if audio:
+            cmd += ["-disposition:a:0", "default"]
+        for number, (_stream, info) in enumerate(subs):
+            cmd += [f"-c:s:{number}", "dvdsub", f"-metadata:s:s:{number}", f"language={info['language']}",
+                    f"-disposition:s:{number}", "0"]
+        if display_name:
+            cmd += ["-metadata", f"title={display_name}"]
+        cmd += ["-max_muxing_queue_size", "4096", "-f", "matroska" if container == "mkv" else "mp4"]
+        if container == "mp4":
+            cmd += ["-movflags", "+faststart"]
+        cmd.append(tmp)
+        errors = []
+        proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                creationflags=_NO_WINDOW)
+        on_process(proc)
+
+        def feed():
+            try:
+                for data in read_ranges(title["parts"], title["ranges"], should_stop):
+                    proc.stdin.write(data)
+            except (OSError, ValueError):
+                pass                                      # ffmpeg が先に終わった・止められた
+            finally:
+                try:
+                    proc.stdin.close()
+                except OSError:
+                    pass
+        threading.Thread(target=feed, daemon=True).start()
+        threading.Thread(target=lambda: errors.extend(
+            raw.decode("utf-8", errors="replace").rstrip() for raw in proc.stderr), daemon=True).start()
+        for raw in proc.stdout:
+            if should_stop():
+                proc.kill()
+                break
+            text = raw.decode("ascii", errors="replace").strip()
+            if text.startswith("out_time_ms=") and title["duration"] > 0:
+                try:
+                    progress(min(1.0, int(text.split("=", 1)[1]) / 1_000_000 / title["duration"]))
+                except ValueError:
+                    pass
+        proc.wait()
+        if should_stop():
+            raise DvdError("中止しました")
+        if proc.returncode != 0 or not os.path.isfile(tmp) or os.path.getsize(tmp) == 0:
+            tail = [x for x in errors if x.strip()][-3:]
+            raise DvdError("ffmpeg が失敗しました: " + (" / ".join(tail) or f"終了コード {proc.returncode}"))
+        final = unique_path(dst if container != "mkv" or dst.lower().endswith(".mkv") else os.path.splitext(dst)[0] + ".mkv")
+        os.replace(tmp, final)
+        return final
+    except OSError as e:
+        raise DvdError(f"書きこめませんでした: {e}")
+    finally:
+        for leftover in (chapter_file, tmp):
+            try:
+                if os.path.exists(leftover):
+                    os.remove(leftover)                   # 作りかけと、チャプターの一時ファイルは残さない
+            except OSError:
+                pass
+
+
+def encoder_args_for(app, app_module, qp):
+    """本体で選んでいるエンコーダーの引数(借りられないときは、x264)。戻り値: (引数, 画面に出す名前)"""
+    try:
+        encoder = app._current_encoder()
+        make = getattr(app_module, "encoder_video_args", None)
+        if callable(make):
+            return list(make(encoder, qp)), str(encoder)
+    except Exception:  # noqa: BLE001
+        pass
+    return ["-c:v", "libx264", "-preset", "medium", "-crf", str(max(0, qp - 2))], "x264"
+
+
+def stream_summary(title):
+    audio = " / ".join(f"{LANGUAGE_NAMES.get(a['language'], a['language'])} {a['codec']} {a['channels']}ch"
+                       + ("(コメンタリー)" if a.get("commentary") else "") for a in title["audio"]) or "なし"
+    subs = "・".join(LANGUAGE_NAMES.get(s["language"], s["language"]) for s in title["subs"]) or "なし"
+    return audio, subs
+
+
+# ----------------------------------------------------------------------
+# 画面
+# ----------------------------------------------------------------------
+WINDOW_TITLE = "DVD の ISO をエンコードする"
+INTRO = ("DVD の ISO(または VIDEO_TS フォルダ)から、タイトルを選んで mkv / mp4 にします。ISO は、そのまま読みます(マウントも展開も要りません。元のファイルは変更しません)。\n"
+         "いちばん長いタイトルに、最初からチェックが入ります。チェックは、行をダブルクリック(またはスペースキー)で切りかえられます。")
+WRAP = 1040
+CHECK_ON, CHECK_OFF = "✔ する", "—"
+
+
+def _make_window_class(tk, ttk, messagebox, filedialog):
+    class DvdWindow(tk.Toplevel):
+        def __init__(self, host, app_module):
+            super().__init__(host.app)
+            self.host, self.app_module = host, app_module
+            self.title(WINDOW_TITLE)
+            self.geometry("1120x640")
+            self.minsize(900, 460)
+            self._queue = queue.Queue()
+            self._worker = None                    # 本体は、閉じるときにこの2つ(_worker / _request_stop)を見る
+            self._stop = False
+            self._proc = None
+            self._closed = False
+            self.sources = []                      # [{"path", "name", "titles": [...], "state"}]
+            settings = host.settings
+            self.status_var = tk.StringVar(value="ISO か VIDEO_TS フォルダを足してください")
+            self.hint_var = tk.StringVar(value="")
+            mode = str(settings.get(SETTINGS_PREFIX + "mode", MODE_DEINT))
+            self.mode_var = tk.StringVar(value=mode if mode in (MODE_DEINT, MODE_IVTC, MODE_COPY) else MODE_DEINT)
+            self.container_var = tk.StringVar(value="mp4" if settings.get(SETTINGS_PREFIX + "container") == "mp4" else "mkv")
+            self.aac_var = tk.BooleanVar(value=bool(settings.get(SETTINGS_PREFIX + "aac", False)))
+            try:
+                qp = int(settings.get(SETTINGS_PREFIX + "qp", DEFAULT_QP))
+            except (TypeError, ValueError):
+                qp = DEFAULT_QP
+            self.qp_var = tk.IntVar(value=max(10, min(40, qp)))
+            self.out_var = tk.StringVar(value=str(settings.get(SETTINGS_PREFIX + "out", "") or ""))
+
+            ttk.Label(self, padding=(10, 10, 10, 4), wraplength=WRAP, justify="left", text=INTRO).pack(fill=tk.X)
+            box = ttk.LabelFrame(self, text="映像の処理", padding=(8, 4))
+            box.pack(fill=tk.X, padx=10, pady=(2, 0))
+            for value, label in MODE_LABELS:
+                ttk.Radiobutton(box, text=label, value=value, variable=self.mode_var,
+                                command=self._on_mode).pack(side=tk.LEFT, padx=(0, 14))
+            row = ttk.Frame(self, padding=(10, 6, 10, 0))
+            row.pack(fill=tk.X)
+            ttk.Label(row, text="ファイルの形:").pack(side=tk.LEFT)
+            self.container_box = ttk.Combobox(row, textvariable=self.container_var, values=("mkv", "mp4"), width=5, state="readonly")
+            self.container_box.pack(side=tk.LEFT, padx=(4, 0))
+            ttk.Label(row, text="(字幕は mkv のときだけ入ります)", foreground="#666666").pack(side=tk.LEFT, padx=(4, 0))
+            ttk.Label(row, text="画質(QP。小さいほどきれいで大きい):").pack(side=tk.LEFT, padx=(18, 0))
+            self.qp_box = ttk.Spinbox(row, from_=10, to=40, width=4, textvariable=self.qp_var)
+            self.qp_box.pack(side=tk.LEFT, padx=(4, 0))
+            self.aac_check = ttk.Checkbutton(row, text="音声を AAC にする(チェックなし = DVD の音声のまま)", variable=self.aac_var)
+            self.aac_check.pack(side=tk.LEFT, padx=(18, 0))
+            row = ttk.Frame(self, padding=(10, 6, 10, 0))
+            row.pack(fill=tk.X)
+            ttk.Label(row, text="出力先(空 = ISO と同じフォルダ):").pack(side=tk.LEFT)
+            ttk.Entry(row, textvariable=self.out_var).pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(6, 0))
+            ttk.Button(row, text="選ぶ...", command=self._choose_out).pack(side=tk.LEFT, padx=(6, 0))
+
+            mid = ttk.Frame(self, padding=(10, 6))
+            mid.pack(fill=tk.BOTH, expand=True)
+            columns = (("check", "エンコード", 80), ("length", "長さ", 70), ("chapters", "チャプター", 70), ("video", "映像", 90),
+                       ("audio", "音声", 230), ("subs", "字幕", 100), ("state", "状態", 260))
+            self.tree = ttk.Treeview(mid, columns=[c[0] for c in columns], show="tree headings", selectmode="extended")
+            self.tree.heading("#0", text="ISO / タイトル")
+            self.tree.column("#0", width=220, anchor="w")
+            for key, label, width in columns:
+                self.tree.heading(key, text=label)
+                self.tree.column(key, width=width, anchor="w")
+            scroll = ttk.Scrollbar(mid, orient="vertical", command=self.tree.yview)
+            self.tree.configure(yscrollcommand=scroll.set)
+            self.tree.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+            scroll.pack(side=tk.LEFT, fill=tk.Y)
+            self.tree.tag_configure("ok", background="#c6efce", foreground="#006100")
+            self.tree.tag_configure("ng", background="#ffc7ce", foreground="#9c0006")
+            self.tree.tag_configure("off", foreground="#888888")
+            self.tree.bind("<Double-Button-1>", lambda e: self._toggle())
+            self.tree.bind("<space>", lambda e: (self._toggle(), "break")[1])
+            ttk.Label(self, textvariable=self.hint_var, padding=(10, 0), foreground="#666666",
+                      wraplength=WRAP, justify="left").pack(fill=tk.X)
+
+            ops = ttk.Frame(self, padding=(10, 6))
+            ops.pack(fill=tk.X)
+            self.iso_button = ttk.Button(ops, text="ISO を選ぶ...", command=self._choose_iso)
+            self.iso_button.pack(side=tk.LEFT)
+            self.folder_button = ttk.Button(ops, text="VIDEO_TS フォルダを選ぶ...", command=self._choose_folder)
+            self.folder_button.pack(side=tk.LEFT, padx=(6, 0))
+            self.toggle_button = ttk.Button(ops, text="選んだ行のチェックを切りかえる", command=self._toggle)
+            self.toggle_button.pack(side=tk.LEFT, padx=(6, 0))
+            self.clear_button = ttk.Button(ops, text="一覧を空にする", command=self._clear)
+            self.clear_button.pack(side=tk.LEFT, padx=(6, 0))
+            ttk.Button(ops, text="閉じる", command=self._close).pack(side=tk.RIGHT)
+            self.stop_button = ttk.Button(ops, text="中止", command=self._request_stop)
+            self.stop_button.pack(side=tk.RIGHT, padx=(0, 6))
+            self.start_button = ttk.Button(ops, text="開始", command=self._start)
+            self.start_button.pack(side=tk.RIGHT, padx=(0, 6))
+
+            bottom = ttk.Frame(self, padding=(10, 0, 10, 10))
+            bottom.pack(fill=tk.X)
+            self.progress = ttk.Progressbar(bottom, mode="determinate", maximum=100)
+            self.progress.pack(fill=tk.X)
+            ttk.Label(bottom, textvariable=self.status_var, wraplength=WRAP, justify="left").pack(anchor="w", pady=(2, 0))
+
+            self.protocol("WM_DELETE_WINDOW", self._close)
+            self._setup_dnd()
+            self._on_mode()
+            self.after(150, self._poll)
+
+        # ---- 部品
+        def _busy(self):
+            return self._worker is not None and self._worker.is_alive()
+
+        def _on_mode(self):
+            copy = self.mode_var.get() == MODE_COPY
+            self.container_box.configure(state="disabled" if copy else "readonly")
+            self.qp_box.state(["disabled" if copy else "!disabled"])
+            self.aac_check.state(["disabled" if copy else "!disabled"])
+
+        def _checked(self):
+            return [(n, k) for n, source in enumerate(self.sources) for k, title in enumerate(source["titles"])
+                    if title.get("checked") and not title.get("done") and not title.get("error")]
+
+        def _update_buttons(self):
+            busy = self._busy()
+            for button in (self.iso_button, self.folder_button, self.toggle_button, self.clear_button):
+                button.state(["disabled" if busy else "!disabled"])
+            self.start_button.state(["disabled" if busy or not self._checked() else "!disabled"])
+            self.stop_button.state(["!disabled" if busy else "disabled"])
+
+        def _refresh_source(self, n):
+            source = self.sources[n]
+            iid = f"s{n}"
+            if self.tree.exists(iid):
+                self.tree.delete(*self.tree.get_children(iid))
+                self.tree.item(iid, values=("", "", "", "", "", "", source.get("state", "")),
+                               tags=(("ng",) if source.get("failed") else ()))
+            else:
+                self.tree.insert("", tk.END, iid=iid, text=os.path.basename(source["path"].rstrip("\\/")) or source["path"],
+                                 open=True, values=("", "", "", "", "", "", source.get("state", "")),
+                                 tags=(("ng",) if source.get("failed") else ()))
+            for k, title in enumerate(source["titles"]):
+                self._put_title(n, k, title)
+
+        def _put_title(self, n, k, title):
+            iid = f"s{n}t{k}"
+            if title.get("error"):
+                values, tags = ("", "", "", "", "", "", "読めません: " + title["error"]), ("ng",)
+            else:
+                audio, subs = stream_summary(title)
+                tag = title.get("tag") or ("" if title.get("checked") else "off")
+                values = (CHECK_ON if title.get("checked") else CHECK_OFF, time_text(title["duration"]), len(title["chapters"]),
+                          f"{title['aspect']} {title['standard']}", audio, subs, title.get("state") or title.get("note", ""))
+                tags = (tag,) if tag else ()
+            if self.tree.exists(iid):
+                self.tree.item(iid, values=values, tags=tags)
+            else:
+                self.tree.insert(f"s{n}", tk.END, iid=iid, text=f"タイトル {title['number']}", values=values, tags=tags)
+
+        def _toggle(self):
+            if self._busy():
+                return
+            for iid in self.tree.selection():
+                m = re.fullmatch(r"s(\d+)t(\d+)", iid)
+                if not m:
+                    continue
+                n, k = int(m.group(1)), int(m.group(2))
+                title = self.sources[n]["titles"][k]
+                if title.get("error"):
+                    continue
+                title["checked"] = not title.get("checked")
+                title["done"], title["state"], title["tag"] = False, "", ""
+                self._put_title(n, k, title)
+            self._update_buttons()
+
+        def _setup_dnd(self):
+            """ドラッグ&ドロップ(本体のツールの画面と同じく、tkinterdnd2 が入っているときだけ使える)"""
+            try:
+                from tkinterdnd2 import TkinterDnD, DND_FILES  # type: ignore
+                TkinterDnD._require(self)
+                self.tree.drop_target_register(DND_FILES)
+                self.tree.dnd_bind("<<Drop>>", self._on_drop)
+                self.hint_var.set("一覧に ISO(または VIDEO_TS フォルダ)をドラッグ&ドロップしても追加できます")
+            except Exception:  # noqa: BLE001
+                self.hint_var.set("ドラッグ&ドロップを使うには、コマンドプロンプトで  pip install tkinterdnd2  を実行して"
+                                  "再起動してください(使わなくても、「ISO を選ぶ」から追加できます)")
+
+        def _on_drop(self, event):
+            try:
+                dropped = list(self.tk.splitlist(event.data))
+            except tk.TclError:
+                dropped = [event.data]
+            self.add_paths(dropped)
+
+        def _choose_iso(self):
+            chosen = filedialog.askopenfilenames(parent=self, title="DVD の ISO を選ぶ(複数選べます)",
+                                                 filetypes=[("ISO", "*.iso *.img"), ("すべてのファイル", "*.*")])
+            self.add_paths(list(chosen or ()))
+
+        def _choose_folder(self):
+            chosen = filedialog.askdirectory(parent=self, title="VIDEO_TS フォルダ(または、その1つ上のフォルダ)を選ぶ")
+            if chosen:
+                self.add_paths([chosen])
+
+        def _choose_out(self):
+            chosen = filedialog.askdirectory(parent=self, title="出力先のフォルダを選ぶ",
+                                             initialdir=self.out_var.get().strip() or None)
+            if chosen:
+                self.out_var.set(os.path.normpath(chosen))
+
+        def add_paths(self, paths):
+            if self._busy():
+                return
+            known = {os.path.normcase(os.path.abspath(s["path"])) for s in self.sources}
+            todo = []
+            for path in paths:
+                path = os.path.normpath(str(path))
+                if os.path.normcase(os.path.abspath(path)) in known or not os.path.exists(path):
+                    continue
+                known.add(os.path.normcase(os.path.abspath(path)))
+                self.sources.append({"path": path, "name": "", "titles": [], "state": "中身を調べています..."})
+                self._refresh_source(len(self.sources) - 1)
+                todo.append(len(self.sources) - 1)
+            if not todo:
+                return
+            self._stop = False
+            self._worker = threading.Thread(target=self._work_load, args=(todo,), daemon=True)
+            self._worker.start()
+            self._update_buttons()
+
+        def _work_load(self, todo):
+            for n in todo:
+                if self._stop:
+                    break
+                path = self.sources[n]["path"]
+                try:
+                    source = open_source(path)
+                    titles = [t for t in read_titles(source) if t.get("error") or t["duration"] >= TITLE_MIN_SEC]
+                    good = [t for t in titles if not t.get("error")]
+                    for title in good:
+                        if looks_scrambled(title):
+                            title["error"] = "コピーガードがかかっています(暗号化されているので、読めません)"
+                    good = [t for t in titles if not t.get("error")]
+                    if good:
+                        max(good, key=lambda t: t["duration"])["checked"] = True
+                    state = f"タイトル {len(good)} 本" if good else "エンコードできるタイトルがありません"
+                    update = {"name": source.name, "titles": titles, "state": state, "failed": not good}
+                except DvdError as e:
+                    update = {"state": "読めませんでした: " + str(e), "failed": True}
+                except Exception as e:  # noqa: BLE001
+                    update = {"state": f"読めませんでした: {type(e).__name__}: {e}", "failed": True}
+                self.host.log(LOG_PREFIX + f"{path}: {update['state']}")
+                self._queue.put(("source", n, update))
+            self._queue.put(("status", "エンコードするタイトルにチェックを入れて、「開始」を押してください"))
+
+        def _clear(self):
+            if self._busy():
+                return
+            self.sources = []
+            self.tree.delete(*self.tree.get_children())
+            try:
+                while True:
+                    self._queue.get_nowait()             # 前の処理の、まだ画面に出していない知らせは捨てる
+            except queue.Empty:
+                pass
+            self.progress.configure(value=0)
+            self._update_buttons()
+
+        # ---- エンコード
+        def _start(self):
+            if self._busy():
+                return
+            todo = self._checked()
+            if not todo:
+                return
+            ffmpeg = find_tool(self.app_module, "ffmpeg")
+            ffprobe = find_tool(self.app_module, "ffprobe")
+            if not ffmpeg or not ffprobe:
+                messagebox.showerror(WINDOW_TITLE, "ffmpeg / ffprobe が見つかりません。\n「ツール」→「環境セットアップ...」で確かめてください。",
+                                     parent=self)
+                return
+            out = self.out_var.get().strip()
+            if out:
+                try:
+                    os.makedirs(out, exist_ok=True)
+                except OSError as e:
+                    messagebox.showerror(WINDOW_TITLE, f"出力先のフォルダを作れません。\n{e}", parent=self)
+                    return
+            mode = self.mode_var.get()
+            try:
+                qp = max(10, min(40, int(self.qp_var.get())))
+            except (tk.TclError, TypeError, ValueError):
+                qp = DEFAULT_QP
+            container = "mkv" if mode == MODE_COPY else self.container_var.get()
+            settings = self.host.settings
+            settings[SETTINGS_PREFIX + "mode"], settings[SETTINGS_PREFIX + "container"] = mode, self.container_var.get()
+            settings[SETTINGS_PREFIX + "aac"], settings[SETTINGS_PREFIX + "qp"] = bool(self.aac_var.get()), qp
+            settings[SETTINGS_PREFIX + "out"] = out
+            try:
+                self.host.save_settings()
+            except Exception:  # noqa: BLE001
+                pass
+            args, encoder_name = encoder_args_for(self.host.app, self.app_module, qp)
+            self._stop = False
+            self._worker = threading.Thread(target=self._work_encode, daemon=True, args=(
+                todo, ffmpeg, ffprobe, mode, container, args, encoder_name, bool(self.aac_var.get()), out))
+            self._worker.start()
+            self._update_buttons()
+
+        def _work_encode(self, todo, ffmpeg, ffprobe, mode, container, args, encoder_name, to_aac, out):
+            def log(line):
+                self.host.log(LOG_PREFIX + line)
+            done = failed = 0
+            per_source = {}
+            for n, _k in todo:
+                per_source[n] = per_source.get(n, 0) + 1
+            for count, (n, k) in enumerate(todo, 1):
+                if self._stop:
+                    break
+                source, title = self.sources[n], self.sources[n]["titles"][k]
+                name = source["name"] + (f"_T{title['number']:02d}" if per_source[n] > 1 else "")
+                name = re.sub(r'[\\/:*?"<>|]', "_", name).strip() or "DVD"
+                folder = out or (os.path.dirname(os.path.abspath(source["path"])) if os.path.isfile(source["path"])
+                                 else os.path.dirname(os.path.abspath(source["path"].rstrip("\\/"))))
+                dst = os.path.join(folder, name + "." + container)
+                self._queue.put(("title", n, k, {"state": "処理しています...", "tag": ""}))
+                self._queue.put(("status", f"{count} / {len(todo)} 本目: {name}(タイトル {title['number']}・{time_text(title['duration'])})"
+                                           + ("" if mode == MODE_COPY else f" エンコーダー: {encoder_name}")))
+                self._queue.put(("progress", 0.0))
+                log(f"始めます: {source['path']} タイトル {title['number']} → {dst}")
+                try:
+                    final = encode_title(ffmpeg, ffprobe, title, dst, mode, args, to_aac=to_aac, display_name=source["name"],
+                                         progress=lambda f: self._queue.put(("progress", f)), log=log,
+                                         should_stop=lambda: self._stop,
+                                         on_process=lambda proc: setattr(self, "_proc", proc))
+                    update = {"state": "できました: " + os.path.basename(final), "tag": "ok", "done": True}
+                    done += 1
+                except DvdError as e:
+                    if self._stop:                       # 中止は、失敗に数えない
+                        update = {"state": "中止しました", "tag": ""}
+                    else:
+                        update = {"state": "できませんでした: " + str(e), "tag": "ng"}
+                        failed += 1
+                except Exception as e:  # noqa: BLE001
+                    update = {"state": f"できませんでした: {type(e).__name__}: {e}", "tag": "ng"}
+                    failed += 1
+                finally:
+                    self._proc = None
+                log(f"{name}: {update['state']}")
+                self._queue.put(("title", n, k, update))
+            text = (f"終わりました。できた {done} 本" + (f" / できなかった {failed} 本(理由は、一覧の「状態」と本体のログに)" if failed else "")
+                    + ("(途中で中止しました)" if self._stop else ""))
+            self._queue.put(("status", text))
+            log(text)
+
+        def _request_stop(self):
+            """中止(本体を閉じるときにも呼ばれる)"""
+            if self._busy():
+                self._stop = True
+                self.status_var.set("中止しています...")
+                proc = self._proc
+                if proc is not None:
+                    try:
+                        kill = getattr(self.app_module, "kill_process_tree", None)
+                        if callable(kill):
+                            kill(proc)
+                        else:
+                            proc.kill()
+                    except Exception:  # noqa: BLE001
+                        try:
+                            proc.kill()
+                        except Exception:  # noqa: BLE001
+                            pass
+
+        def _poll(self):
+            """裏の処理からの知らせを、画面に出す。途中で失敗しても、次の回は必ず動かす(ここが止まると、画面が固まったままになる)"""
+            if self._closed:
+                return
+            try:
+                self._drain()
+            except Exception as e:  # noqa: BLE001
+                try:
+                    self.host.log(f"[プラグイン] 画面の更新で失敗しました: {type(e).__name__}: {e}")
+                except Exception:  # noqa: BLE001
+                    pass
+            finally:
+                if not self._closed:
+                    try:
+                        self._update_buttons()
+                        self.after(150, self._poll)
+                    except Exception:  # noqa: BLE001
+                        pass                             # 画面がもう無い
+
+        def _drain(self):
+            try:
+                while True:
+                    kind, *rest = self._queue.get_nowait()
+                    if kind == "status":
+                        self.status_var.set(rest[0])
+                    elif kind == "progress":
+                        self.progress.configure(value=rest[0] * 100.0)
+                    elif kind == "source":
+                        n, update = rest
+                        if n >= len(self.sources):
+                            continue                     # 一覧を空にしたあとに届いた、古い知らせ
+                        self.sources[n].update(update)
+                        self._refresh_source(n)
+                    elif kind == "title":
+                        n, k, update = rest
+                        if n >= len(self.sources) or k >= len(self.sources[n]["titles"]):
+                            continue
+                        self.sources[n]["titles"][k].update(update)
+                        self._put_title(n, k, self.sources[n]["titles"][k])
+            except queue.Empty:
+                pass
+
+        def _close(self):
+            if self._busy():
+                if not messagebox.askyesno("確認", "処理の途中です。中止して閉じますか?\n(作りかけのファイルは、残しません)", parent=self):
+                    return
+                self._request_stop()
+                self._worker.join(timeout=10)
+            self._closed = True
+            self.destroy()
+
+    return DvdWindow
+
+
+def register(host):
+    """起動時に、本体から1回呼ばれる"""
+    import tkinter as tk
+    from tkinter import ttk, messagebox, filedialog
+
+    app_module = sys.modules.get(type(host.app).__module__)
+    if app_module is None:                       # 見つからないときは、本体の関数の置き場所から直接たどる
+        import types
+        app_module = types.SimpleNamespace(**getattr(type(host.app).__init__, "__globals__", {}))
+    window_class = _make_window_class(tk, ttk, messagebox, filedialog)
+    state = {"window": None}
+
+    def open_window():
+        window = state["window"]
+        try:
+            if window is not None and window.winfo_exists():
+                window.lift()
+                window.focus_force()
+                return
+        except tk.TclError:
+            pass
+        state["window"] = window_class(host, app_module)
+
+    host.add_tool_menu_item(MENU_LABEL, open_window)

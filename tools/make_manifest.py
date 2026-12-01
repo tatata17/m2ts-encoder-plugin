@@ -25,6 +25,7 @@ PLUGINS = [                                    # (ファイル, 一覧に出す�
     ("interleave_fix_plugin.py", "音声の並びを直す"),
     ("ts_drop_check_plugin.py", "録画の傷を調べる"),
     ("cm_collector_plugin.py", "CMを収集する"),
+    ("dvd_iso_encode_plugin.py", "DVD の ISO をエンコードする"),
 ]
 VERSION_LINE = re.compile(r'^PLUGIN_VERSION\s*=\s*["\']([0-9][0-9.]*)["\']', re.MULTILINE)
 
