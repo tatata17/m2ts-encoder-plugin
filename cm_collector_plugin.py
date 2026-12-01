@@ -68,7 +68,7 @@ import threading
 import time
 
 PLUGIN_API_VERSION = 1
-PLUGIN_VERSION = "2026.12.02.1"
+PLUGIN_VERSION = "2026.12.02.2"
 
 MENU_LABEL = "CMを収集する..."
 LOG_PREFIX = "[CM収集] "
@@ -104,7 +104,6 @@ SOFT_HOPS_MAX = 1            # 音の途切れが無い候補(強いカットだ
 SNAP_SEC = 0.5               # 境目を動かすとき、この秒数より近くにカットがあれば、そこに吸いつける
 QUICK_LENGTHS = (5, 10, 15, 30)
 PLAY_FPS = 12                # 境目を直す画面で再生するときの、1秒あたりのコマ数(確かめるだけなので、少なめ)
-PLAY_WIDTH = 320             # そのときの絵の幅
 PLAY_AROUND = 3.0            # 「境目の前後を再生」で、境目の前とうしろに再生する秒数
 
 # ---- 記録するときの決まり
@@ -1111,12 +1110,13 @@ WRAP = 1040
 PAD = 14                       # 時間の帯の、左右の余白
 LEGEND = ("水色 = 音の途切れ / 灰色の短い線 = 絵の切りかわり(濃いほど大きい) / 赤い線 = 境目 / "
           "緑 = 5秒の倍数の長さ / 黄 = それ以外の長さ / 灰 = 収集しない / 下の紫 = 右上にロゴが出ている所(番組)")
-EDIT_HELP = ("境目(赤い線)はドラッグで動かせます。近くに絵の切りかわりがあれば、そこに吸いつきます(Shift を押しながらだと、吸いつきません)。\n"
+EDIT_HELP_FULL = ("境目(赤い線)はドラッグで動かせます。近くに絵の切りかわりがあれば、そこに吸いつきます(Shift を押しながらだと、吸いつきません)。\n"
              "何もない所をダブルクリックで境目を足し、境目をダブルクリック(または右クリック・Delete)で消します。"
              "← → で1コマずつ、Shift+← → で 0.5 秒ずつ動かせます。\n"
              "分かれてしまった CM は、下の一覧で Ctrl か Shift を押しながら選んで「選んだ CM をつなげる」(または J キー)で、1本にできます。"
              "CM ではないものは、一覧で選んで Delete で外せます(どちらも、一覧の右クリックからも選べます)。\n"
              "中身は、再生して確かめられます: P で境目の前後3秒、Enter で選んだ CM を頭から(左上の絵の所に出ます。音も出ます)。")
+EDIT_HELP = "境目(赤い線)はドラッグで動かし、ダブルクリックで足したり消したりします。P で境目の前後を、Enter で選んだ CM を再生して確かめられます。"
 
 
 def _make_window_classes(tk, ttk, messagebox, filedialog, simpledialog):
@@ -1127,8 +1127,14 @@ def _make_window_classes(tk, ttk, messagebox, filedialog, simpledialog):
             super().__init__(owner)
             self.owner, self.file, self.ffmpeg, self.on_done, self.on_remove = owner, file, ffmpeg, on_done, on_remove
             self.title("CM の境目を直す - " + os.path.basename(file["path"]))
-            self.geometry("1080x820")
-            self.minsize(900, 600)
+            # 画面の高さに合わせて、絵の大きさと、この画面の高さを決める(下のボタンが、画面の外に出ないように)
+            try:
+                screen = int(self.winfo_screenheight())
+            except (tk.TclError, TypeError, ValueError):
+                screen = 900
+            self.pic_h = max(120, min(240, (screen - 110 - 400) // 2))
+            self.geometry(f"1080x{400 + 2 * self.pic_h}+40+10")
+            self.minsize(900, 520)
             self.model = BlockModel(block["bounds"], file.get("cuts") or [], file["duration"], block.get("keep"))
             self.silences = file.get("silences") or []
             self.logo_absent = file.get("logo_absent")   # None = ロゴは見分けられなかった
@@ -1172,6 +1178,8 @@ def _make_window_classes(tk, ttk, messagebox, filedialog, simpledialog):
             for seconds in QUICK_LENGTHS:
                 ttk.Button(row, text=f"ここから{seconds}秒", command=lambda s=seconds: self._quick(s)).pack(side=tk.LEFT, padx=(6, 0))
             ttk.Label(row, text="の所に、次の境目を置きます", foreground="#666666").pack(side=tk.LEFT, padx=(8, 0))
+            ttk.Button(row, text="操作の説明...", command=lambda: messagebox.showinfo(
+                "操作の説明", EDIT_HELP_FULL, parent=self)).pack(side=tk.RIGHT)
 
             bottom = ttk.Frame(self, padding=(10, 8, 10, 10))
             bottom.pack(side=tk.BOTTOM, fill=tk.X)       # 先に置く(画面が低くても、ボタンが隠れないように)
@@ -1189,10 +1197,10 @@ def _make_window_classes(tk, ttk, messagebox, filedialog, simpledialog):
             left = ttk.Frame(mid)
             left.pack(side=tk.LEFT, fill=tk.Y)
             ttk.Label(left, textvariable=self.before_caption).pack(anchor="w")
-            self.before_label = ttk.Label(left, text="(境目を選ぶと、ここに出ます)", width=40, anchor="center")
+            self.before_label = ttk.Label(left, text="(境目を選ぶと、ここに出ます)", width=30, anchor="center")
             self.before_label.pack(anchor="w")
             ttk.Label(left, text="境目の直後の絵").pack(anchor="w", pady=(8, 0))
-            self.after_label = ttk.Label(left, text="", width=40, anchor="center")
+            self.after_label = ttk.Label(left, text="", width=30, anchor="center")
             self.after_label.pack(anchor="w")
             right = ttk.Frame(mid)
             right.pack(side=tk.LEFT, fill=tk.BOTH, expand=True, padx=(12, 0))
@@ -1728,9 +1736,9 @@ def _make_window_classes(tk, ttk, messagebox, filedialog, simpledialog):
                         if token != self._pair_token:
                             continue                   # もう別の所を選んでいる
                         before, after = self._new_file(".png"), self._new_file(".png")
-                        grab_frame(self.ffmpeg, self.file["path"], max(0.0, t - 0.10), before, width=320, deinterlace=True)
+                        grab_frame(self.ffmpeg, self.file["path"], max(0.0, t - 0.10), before, height=self.pic_h, deinterlace=True)
                         grab_frame(self.ffmpeg, self.file["path"], min(self.model.duration - 0.05, t + 0.07), after,
-                                   width=320, deinterlace=True)
+                                   height=self.pic_h, deinterlace=True)
                         self._results.put(("pair", token, before, after))
                     elif kind == "thumb":
                         path = self._new_file(".png")
@@ -1752,7 +1760,7 @@ def _make_window_classes(tk, ttk, messagebox, filedialog, simpledialog):
                         proc = subprocess.Popen(
                             [self.ffmpeg, "-hide_banner", "-nostdin", "-loglevel", "error", "-ss", f"{start:.3f}",
                              "-t", f"{end - start:.3f}", "-i", source, "-map", "0:v:0", "-an",
-                             "-vf", f"fps={PLAY_FPS},scale=trunc(iw*sar/2)*2:ih,setsar=1,scale={PLAY_WIDTH}:-2",
+                             "-vf", f"fps={PLAY_FPS},scale=trunc(iw*sar/2)*2:ih,setsar=1,scale=-2:{self.pic_h}",
                              "-f", "image2pipe", "-c:v", "ppm", "-"],
                             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, creationflags=_NO_WINDOW)
                         player = {"proc": proc, "frames": queue.Queue(maxsize=24), "start": start, "end": end, "wav": wav,
