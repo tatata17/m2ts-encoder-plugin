@@ -61,7 +61,7 @@ import tempfile
 import threading
 
 PLUGIN_API_VERSION = 1
-PLUGIN_VERSION = "2026.12.01.9"
+PLUGIN_VERSION = "2026.12.01.10"
 
 MENU_LABEL = "CMを収集する..."
 LOG_PREFIX = "[CM収集] "
@@ -963,9 +963,9 @@ def _make_window_classes(tk, ttk, messagebox, filedialog, simpledialog):
     class BlockEditor(tk.Toplevel):
         """1つのブロックを開いて、CM の境目を直す画面"""
 
-        def __init__(self, owner, file, block, ffmpeg, on_done):
+        def __init__(self, owner, file, block, ffmpeg, on_done, on_remove=lambda: None):
             super().__init__(owner)
-            self.owner, self.file, self.ffmpeg, self.on_done = owner, file, ffmpeg, on_done
+            self.owner, self.file, self.ffmpeg, self.on_done, self.on_remove = owner, file, ffmpeg, on_done, on_remove
             self.title("CM の境目を直す - " + os.path.basename(file["path"]))
             self.geometry("1080x800")
             self.minsize(900, 600)
@@ -1012,11 +1012,12 @@ def _make_window_classes(tk, ttk, messagebox, filedialog, simpledialog):
 
             bottom = ttk.Frame(self, padding=(10, 8, 10, 10))
             bottom.pack(side=tk.BOTTOM, fill=tk.X)       # 先に置く(画面が低くても、ボタンが隠れないように)
+            ttk.Label(self, textvariable=self.status_var, foreground="#666666", padding=(10, 4, 10, 0)).pack(
+                side=tk.BOTTOM, fill=tk.X)
             ttk.Button(bottom, text="選んだ CM をつなげる (J)", command=self._join).pack(side=tk.LEFT)
             ttk.Button(bottom, text="CM ではないので外す (Delete)", command=self._remove_rows).pack(side=tk.LEFT, padx=(6, 0))
             ttk.Button(bottom, text="選んだ CM を 収集する / しない", command=self._toggle_keep).pack(side=tk.LEFT, padx=(6, 0))
             ttk.Button(bottom, text="一時フォルダを開く", command=self._open_tmp).pack(side=tk.LEFT, padx=(6, 0))
-            ttk.Label(bottom, textvariable=self.status_var, foreground="#666666").pack(side=tk.LEFT, padx=(12, 0))
             ttk.Button(bottom, text="キャンセル", command=self._close).pack(side=tk.RIGHT)
             ttk.Button(bottom, text="この内容で確定する", command=self._confirm).pack(side=tk.RIGHT, padx=(0, 6))
 
@@ -1368,6 +1369,17 @@ def _make_window_classes(tk, ttk, messagebox, filedialog, simpledialog):
             self.sel = 0 if self.model.bounds else None
             self.view = self._full_view()
             self._changed()
+            if not any(self.model.keep):
+                self._offer_remove()
+
+        def _offer_remove(self):
+            """収集する CM が1本も無くなったとき: ブロックごと外すか、たずねる。外したら True"""
+            if not messagebox.askyesno(WINDOW_TITLE, "このブロックには、収集する CM が1本もありません。\nブロックごと、一覧から外しますか?",
+                                       parent=self):
+                return False
+            self._close()
+            self.on_remove()
+            return True
 
         def _join(self):
             """一覧で選んだ CM(いちばん上から、いちばん下まで)を、1本につなげる。あいだの境目を消す"""
@@ -1523,7 +1535,7 @@ def _make_window_classes(tk, ttk, messagebox, filedialog, simpledialog):
         # ---- 閉じる
         def _confirm(self):
             if len(self.model.bounds) < 2 or not any(self.model.keep):
-                messagebox.showinfo(WINDOW_TITLE, "収集する CM が1本もありません。", parent=self)
+                self._offer_remove()
                 return
             odd = sum(1 for seg in self.model.segments() if seg["keep"] and not on_grid(seg["end"] - seg["start"]))
             if odd and not messagebox.askyesno(
@@ -1967,7 +1979,14 @@ def _make_window_classes(tk, ttk, messagebox, filedialog, simpledialog):
                     self._refresh_file(n, keep_selection=f"f{n}b{b}")
                     self.status_var.set("確定しました。「確定したCMを収集する」で、CMライブラリに記録します")
                     self._update_buttons()
-            self._editor = BlockEditor(self, file, block, ffmpeg, done)
+            def remove():
+                self._editor = None
+                if not self._closed and block in file["blocks"]:
+                    file["blocks"].remove(block)
+                    self._refresh_file(n, keep_selection=f"f{n}")
+                    self.status_var.set("CM ではなかったブロックを、一覧から外しました")
+                    self._update_buttons()
+            self._editor = BlockEditor(self, file, block, ffmpeg, done, remove)
 
         def _add_block(self):
             if self._busy():
