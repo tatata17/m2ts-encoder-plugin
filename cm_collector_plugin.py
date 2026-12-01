@@ -1,0 +1,1747 @@
+# -*- coding: utf-8 -*-
+"""
+m2ts-encoder のプラグイン: CM を収集する
+
+録画(ts / m2ts。エンコード後の mp4 / mkv でも可)から CM を見つけて、1本ずつ「CMライブラリ」に記録していきます。
+元の録画は読むだけで、変更しません。書きこむのは、CMライブラリのフォルダの中だけです。
+
+流れ:
+  1. 探す    … 録画を読んで、CM がつながっていそうな所(ブロック)の候補を出す
+  2. 直す    … ブロックを開いて、CM と CM の境目を手で直す(自動は、候補を出すところまで)
+  3. 収集する … 確定した CM を、1本ずつ記録する
+
+探しかた(候補の出しかた):
+  CM と CM の間は、黒い画面を挟まずに直接切りかわるのがふつうなので、黒い画面には頼りません。
+  「音が途切れる所」と「絵が大きく切りかわる所(カット)」を拾い、その間隔が 5秒の倍数(5 / 10 / 15 / 30秒…)で
+  続いている所を、CM のブロックの候補にします。当たり外れがあるので、境目は必ず目で確かめてください。
+
+1本の CM の記録(CMライブラリ\\cm_長さ_番号\\ の中):
+  01.jpg 〜 09.jpg … CM の中から、ほぼ等間隔に取り出した9枚の画像
+  info.json       … 長さ、元のファイル、番組名・チャンネル・放送日(分かるとき)、収集した日時、放送された回数など
+  clip.ts / .mkv  … CM の動画そのもの(設定でオンにしたとき。エンコードしなおさない切りぬきなので、頭が少し手前から始まることがあります)
+
+同じ CM をもう一度見つけたとき:
+  9枚の画像の見た目(指紋)と長さが、収集済みの CM とほぼ同じなら、新しい記録は作りません。
+  その CM の「放送された回数」と「最後に放送された日」だけを更新します。長さが違うもの(15秒版と30秒版)は、別の CM です。
+
+境目を直す画面でできること:
+  境目をドラッグで動かす(近くの絵の切りかわりに吸いつく)/ ダブルクリックで足す・消す / 「ここから5秒・10秒・15秒・30秒」で次の境目を置く /
+  境目の直前・直後の絵を見る / 境目の前後2秒の音を聞く / CM ごとに「収集する・しない」を切りかえる。
+  このとき見せる絵と音は、Windows の一時フォルダに作り、画面を閉じるときに消します(録画のあるフォルダには、何も作りません)。
+
+まだ入っていないもの:
+  画像からの文字の読み取り(文字認識)は、この版には入っていません。info.json に「"ocr": "未実施"」と記録してあり、
+  あとから足せる形にしてあります。
+
+本体の内部の関数を借りています: find_ffmpeg / find_ffprobe(ffmpeg の場所を探す)、app.tree / app.row_data(本体の一覧で
+選んでいる行と、番組名・チャンネル・放送日)。
+本体の更新のあとで動かなくなったら、まずここを疑ってください(借りられないときは、自前のやり方に切りかえます)。
+
+使い方: 「ツール」→「プラグインを更新...」から入れるか、プラグインフォルダにこのファイルを置いて、アプリを起動しなおします。
+        「ツール」→「プラグイン」→「CMを収集する...」を開きます。
+"""
+import datetime
+import json
+import os
+import queue
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+
+PLUGIN_API_VERSION = 1
+PLUGIN_VERSION = "2026.12.01.1"
+
+MENU_LABEL = "CMを収集する..."
+LOG_PREFIX = "[CM収集] "
+SETTING_LIBRARY, SETTING_CLIP = "plugin_cm_collector_library", "plugin_cm_collector_save_clip"
+EXTENSIONS = (".ts", ".m2ts", ".mts", ".mp4", ".mkv")
+INDEX_NAME = "index.json"
+_NO_WINDOW = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
+
+# ---- 探すときの目安
+SCENE_MIN = 0.25             # これより大きく絵が変わった所を「カット」として拾う(0〜1)
+SCENE_STRONG = 0.40          # これ以上なら「強いカット」
+SILENCE_DB = -45             # これより小さい音が
+SILENCE_MIN_SEC = 0.25       # この秒数つづいたら「音の途切れ」
+CUT_NEAR_SILENCE = 0.35      # 音の途切れの前後この秒数にあるカットを、その途切れの「境目」とみなす
+GRID_SEC = 5.0               # CM の長さの目安(この倍数)
+GRID_TOLERANCE = 0.4         # 目安からのずれを、この秒数まで許す
+SEGMENT_MAX_SEC = 95.0       # 1本の CM として見る、いちばん長い長さ
+BLOCK_MIN_SEGMENTS = 2       # この本数より少ないつながりは、ブロックにしない
+BLOCK_MIN_SEC = 25.0         # これより短いつながりも、ブロックにしない
+SAME_AIRING_SEC = 2.0        # 同じ録画の、この秒数より近い所は「同じ1回の放送」とみなす(回数を2重に数えない)
+SNAP_SEC = 0.5               # 境目を動かすとき、この秒数より近くにカットがあれば、そこに吸いつける
+QUICK_LENGTHS = (5, 10, 15, 30)
+
+# ---- 記録するときの決まり
+FRAME_COUNT = 9
+FRAME_INSET = 0.06           # 両端から、長さのこの割合だけ内側に寄せて画像を取る(となりの CM の絵が入らないように)
+FRAME_MAX_WIDTH = 1280
+HASH_W, HASH_H = 9, 8        # 指紋を作るときの、小さな白黒画像の大きさ(横にとなり合う明るさを比べて、64ビットにする)
+SAME_FRAME_DISTANCE = 12     # 指紋の違いがこのビット数以下なら「同じ絵」
+SAME_FRAMES_NEEDED = 6       # 9枚のうち、これだけ「同じ絵」なら「同じ CM」
+SAME_DURATION_SEC = 0.8      # 長さの違いがこれ以下のものどうしだけを比べる
+
+
+class CmError(Exception):
+    """処理できなかったときの理由(そのまま画面に出す文)"""
+
+
+# ----------------------------------------------------------------------
+# 道具
+# ----------------------------------------------------------------------
+def find_tool(app_module, name):
+    """ffmpeg / ffprobe の場所。本体と同じ探し方(アプリのフォルダ → PATH)を使い、だめなら PATH から探す"""
+    finder = getattr(app_module, "find_" + name, None)
+    if callable(finder):
+        try:
+            path = finder()
+            if path:
+                return path
+        except Exception:  # noqa: BLE001
+            pass
+    return shutil.which(name)
+
+
+def time_text(seconds, decimals=0):
+    seconds = max(0.0, float(seconds))
+    whole = int(seconds)
+    tail = f".{int(round((seconds - whole) * 10 ** decimals)):0{decimals}d}" if decimals else ""
+    if decimals and tail == "." + "1" + "0" * decimals:      # 0.96 → 1.0 のような、くり上がり
+        whole, tail = whole + 1, "." + "0" * decimals
+    if whole >= 3600:
+        return f"{whole // 3600}:{whole % 3600 // 60:02d}:{whole % 60:02d}{tail}"
+    return f"{whole // 60}:{whole % 60:02d}{tail}"
+
+
+def parse_time(text):
+    """「1:23:45.6」「12:34」「95.5」を秒にする。読めなければ None"""
+    parts = (text or "").strip().replace("：", ":").split(":")
+    try:
+        numbers = [float(p) for p in parts]
+    except ValueError:
+        return None
+    if not 1 <= len(numbers) <= 3 or any(n < 0 for n in numbers):
+        return None
+    seconds = 0.0
+    for n in numbers:
+        seconds = seconds * 60 + n
+    return seconds
+
+
+def probe(ffprobe, path):
+    """長さ(秒)と、映像の大きさ。調べられなければ CmError"""
+    cmd = [ffprobe, "-v", "error", "-select_streams", "v:0", "-show_entries",
+           "stream=width,height:format=duration", "-of", "json", path]
+    try:
+        done = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, timeout=120, creationflags=_NO_WINDOW)
+        data = json.loads(done.stdout.decode("utf-8", errors="replace"))
+        duration = float((data.get("format") or {}).get("duration") or 0)
+        stream = (data.get("streams") or [{}])[0]
+    except Exception as e:  # noqa: BLE001
+        raise CmError(f"ファイルの中身を調べられませんでした({type(e).__name__}: {e})")
+    if duration <= 0 or not stream.get("width"):
+        raise CmError("映像のあるファイルではないか、長さが分かりません")
+    return {"duration": duration, "width": int(stream["width"]), "height": int(stream["height"])}
+
+
+# ----------------------------------------------------------------------
+# 探す(音の途切れとカットを拾って、CM のブロックの候補を作る)
+# ----------------------------------------------------------------------
+_SILENCE_START = re.compile(r"silence_start:\s*(-?[\d.]+)")
+_SILENCE_END = re.compile(r"silence_end:\s*(-?[\d.]+)")
+_PTS_TIME = re.compile(r"pts_time:\s*(-?[\d.]+)")
+_SCENE_SCORE = re.compile(r"lavfi\.scene_score=([\d.]+)")
+
+
+def parse_detection(lines, duration):
+    """
+    ffmpeg の出力から、音の途切れ [(始まり, 終わり)] と、カット [(時刻, 強さ)] を読む。
+    """
+    silences, cuts = [], []
+    open_start, last_time = None, None
+    for line in lines:
+        m = _SILENCE_START.search(line)
+        if m:
+            open_start = max(0.0, float(m.group(1)))
+            continue
+        m = _SILENCE_END.search(line)
+        if m:
+            end = float(m.group(1))
+            if open_start is not None and end > open_start:
+                silences.append((open_start, end))
+            open_start = None
+            continue
+        if "Parsed_metadata" in line or "lavfi.scene_score" in line:
+            m = _PTS_TIME.search(line)
+            if m:
+                last_time = float(m.group(1))
+            m = _SCENE_SCORE.search(line)
+            if m and last_time is not None:
+                cuts.append((last_time, float(m.group(1))))
+                last_time = None
+    if open_start is not None and duration > open_start:      # 最後まで無音のまま終わった
+        silences.append((open_start, duration))
+    return silences, cuts
+
+
+def detect(ffmpeg, path, duration, progress=lambda f: None, should_stop=lambda: False, on_process=lambda p: None):
+    """録画を1回読んで、音の途切れとカットを拾う。戻り値: (途切れの一覧, カットの一覧)"""
+    graph = (f"[0:v:0]scale=160:90,select='gt(scene,{SCENE_MIN})',metadata=print[v];"
+             f"[0:a:0]silencedetect=noise={SILENCE_DB}dB:d={SILENCE_MIN_SEC}[a]")
+    cmd = [ffmpeg, "-hide_banner", "-nostdin", "-nostats", "-progress", "pipe:1", "-fflags", "+discardcorrupt",
+           "-i", path, "-filter_complex", graph, "-map", "[v]", "-f", "null", "-", "-map", "[a]", "-f", "null", "-"]
+    lines = []
+    proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                            creationflags=_NO_WINDOW)
+    on_process(proc)
+    reader = threading.Thread(target=lambda: lines.extend(
+        raw.decode("utf-8", errors="replace").rstrip() for raw in proc.stderr), daemon=True)
+    reader.start()
+    for raw in proc.stdout:
+        if should_stop():
+            proc.kill()
+            break
+        text = raw.decode("ascii", errors="replace").strip()
+        if text.startswith("out_time_ms=") and duration > 0:
+            try:
+                progress(min(1.0, int(text.split("=", 1)[1]) / 1_000_000 / duration))
+            except ValueError:
+                pass
+    proc.wait()
+    reader.join(timeout=10)
+    if should_stop():
+        raise CmError("中止しました")
+    if proc.returncode != 0:
+        tail = [x for x in lines if x and "silence_" not in x and "Parsed_metadata" not in x][-3:]
+        raise CmError("ffmpeg が失敗しました: " + (" / ".join(tail) or f"終了コード {proc.returncode}"))
+    return parse_detection(lines, duration)
+
+
+def boundary_candidates(silences, cuts):
+    """
+    境目の候補を作る。音の途切れ1つにつき1つ。途切れのそばにカットがあれば、そのカットの時刻(いちばん強いもの)、
+    無ければ途切れのまん中。戻り値: [{"time": 秒, "cut": カットの強さ(無ければ 0)}](時刻の順)
+    """
+    result = []
+    for start, end in silences:
+        near = [(score, t) for t, score in cuts if start - CUT_NEAR_SILENCE <= t <= end + CUT_NEAR_SILENCE]
+        if near:
+            score, t = max(near)
+            result.append({"time": t, "cut": score})
+        else:
+            result.append({"time": (start + end) / 2, "cut": 0.0})
+    result.sort(key=lambda c: c["time"])
+    merged = []
+    for c in result:                                     # ごく近い候補は、強いほうを残す
+        if merged and c["time"] - merged[-1]["time"] < 1.0:
+            if c["cut"] > merged[-1]["cut"]:
+                merged[-1] = c
+        else:
+            merged.append(c)
+    return merged
+
+
+def on_grid(gap):
+    """間隔が、5秒の倍数(5〜95秒)に近いか"""
+    if gap < GRID_SEC - GRID_TOLERANCE or gap > SEGMENT_MAX_SEC + GRID_TOLERANCE:
+        return False
+    return abs(gap - GRID_SEC * round(gap / GRID_SEC)) <= GRID_TOLERANCE
+
+
+def find_blocks(candidates):
+    """
+    境目の候補のうち、間隔が 5秒の倍数で続いている所を、CM のブロックとして取り出す。
+    戻り値: [{"start": 秒, "end": 秒, "bounds": [境目の時刻…(両端をふくむ)]}]
+    """
+    times = [c["time"] for c in candidates]
+    used, blocks = set(), []
+    for first in range(len(times)):
+        if first in used:
+            continue
+        chain, current = [first], first
+        while True:
+            following = next((j for j in range(current + 1, len(times))
+                              if j not in used and on_grid(times[j] - times[current])), None)
+            # いちばん近い「5秒の倍数の所にある候補」へ進む。あいだに、倍数に乗らない候補があっても、とばす
+            if following is None or times[following] - times[current] > SEGMENT_MAX_SEC + GRID_TOLERANCE:
+                break
+            chain.append(following)
+            current = following
+        if len(chain) - 1 >= BLOCK_MIN_SEGMENTS and times[chain[-1]] - times[chain[0]] >= BLOCK_MIN_SEC:
+            used.update(chain)
+            bounds = [round(times[i], 3) for i in chain]
+            blocks.append({"start": bounds[0], "end": bounds[-1], "bounds": bounds})
+    blocks.sort(key=lambda b: b["start"])
+    return blocks
+
+
+def snap_time(t, cuts, limit=SNAP_SEC, strong_only=False):
+    """t の近く(limit 秒以内)にカットがあれば、その時刻を返す。無ければ t のまま"""
+    near = [(abs(c - t), c) for c, score in cuts if abs(c - t) <= limit and (score >= SCENE_STRONG or not strong_only)]
+    return min(near)[1] if near else t
+
+
+def clean_bounds(bounds, low, high, minimum=1.0):
+    """境目を、時刻の順にそろえ、範囲の外と、近すぎるもの(minimum 秒より近い)を取り除く"""
+    result = []
+    for t in sorted(b for b in bounds if low <= b <= high):
+        if not result or t - result[-1] >= minimum:
+            result.append(round(t, 3))
+    return result
+
+
+# ----------------------------------------------------------------------
+# 記録する(画像・指紋・切りぬき・重複の照合)
+# ----------------------------------------------------------------------
+def frame_times(start, end, count=FRAME_COUNT):
+    """CM の中から画像を取る時刻(等間隔。両端は少し内側)"""
+    length = end - start
+    inner_start, inner_end = start + length * FRAME_INSET, end - length * FRAME_INSET
+    if count == 1:
+        return [(inner_start + inner_end) / 2]
+    return [inner_start + (inner_end - inner_start) * i / (count - 1) for i in range(count)]
+
+
+# 画面の縦横比を正しくして(放送は横に縮めた形で送られてくる)、縞を消し、大きすぎるものは縮める
+_FRAME_FILTER = (f"bwdif=mode=send_frame:deint=interlaced,scale=trunc(iw*sar/2)*2:ih,setsar=1,"
+                 f"scale='min({FRAME_MAX_WIDTH},iw)':-2")
+
+
+def grab_frame(ffmpeg, src, t, dst, width=None, deinterlace=False, timeout=60):
+    """時刻 t の画像を1枚、dst に書き出す(width を決めると、その幅に縮める)。できなければ CmError"""
+    vf = _FRAME_FILTER if width is None else (
+        ("bwdif=mode=send_frame:deint=interlaced," if deinterlace else "")
+        + f"scale=trunc(iw*sar/2)*2:ih,setsar=1,scale={int(width)}:-2")
+    cmd = [ffmpeg, "-hide_banner", "-nostdin", "-y", "-loglevel", "error", "-ss", f"{max(0.0, t):.3f}", "-i", src,
+           "-map", "0:v:0", "-frames:v", "1", "-vf", vf, "-q:v", "3", dst]
+    try:
+        done = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, timeout=timeout, creationflags=_NO_WINDOW)
+    except Exception as e:  # noqa: BLE001
+        raise CmError(f"画像を取り出せませんでした({type(e).__name__}: {e})")
+    if done.returncode != 0 or not os.path.isfile(dst) or os.path.getsize(dst) == 0:
+        tail = done.stderr.decode("utf-8", errors="replace").strip().splitlines()[-1:] or ["理由は分かりません"]
+        raise CmError("画像を取り出せませんでした: " + tail[0])
+
+
+def image_hashes(ffmpeg, pattern, count):
+    """
+    連番の画像(pattern=…%02d.jpg)から、1枚ずつの指紋(64ビットの整数)を作る。
+    小さな白黒画像(横9×縦8)にして、横にとなり合う点の明るさの大小を、1ビットずつ並べたもの(dHash)。
+    少しのぼけや明るさの違いでは、ほとんど変わらない。
+    """
+    cmd = [ffmpeg, "-hide_banner", "-nostdin", "-loglevel", "error", "-start_number", "1", "-i", pattern,
+           "-vf", f"scale={HASH_W}:{HASH_H}:flags=area,format=gray", "-f", "rawvideo", "-"]
+    try:
+        done = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, timeout=120, creationflags=_NO_WINDOW)
+    except Exception as e:  # noqa: BLE001
+        raise CmError(f"画像の指紋を作れませんでした({type(e).__name__}: {e})")
+    size = HASH_W * HASH_H
+    if done.returncode != 0 or len(done.stdout) < size * count:
+        raise CmError("画像の指紋を作れませんでした")
+    return [dhash(done.stdout[i * size:(i + 1) * size]) for i in range(count)]
+
+
+def dhash(gray):
+    value = 0
+    for row in range(HASH_H):
+        for col in range(HASH_W - 1):
+            value = (value << 1) | (1 if gray[row * HASH_W + col] > gray[row * HASH_W + col + 1] else 0)
+    return value
+
+
+def hamming(a, b):
+    return bin(a ^ b).count("1")
+
+
+def same_cm(hashes_a, duration_a, hashes_b, duration_b):
+    """2つの CM が同じものか(長さがほぼ同じで、9枚のうち6枚以上が同じ絵)"""
+    if abs(duration_a - duration_b) > SAME_DURATION_SEC or len(hashes_a) != len(hashes_b):
+        return False
+    same = sum(1 for x, y in zip(hashes_a, hashes_b) if hamming(x, y) <= SAME_FRAME_DISTANCE)
+    return same >= SAME_FRAMES_NEEDED
+
+
+def load_index(library):
+    """CMライブラリの一覧(index.json)。無ければ空。壊れていたら CmError(上書きして消してしまわないように)"""
+    path = os.path.join(library, INDEX_NAME)
+    if not os.path.exists(path):
+        return {"version": 1, "items": []}
+    try:
+        with open(path, encoding="utf-8") as f:
+            data = json.load(f)
+        if not isinstance(data.get("items"), list):
+            raise ValueError("items がありません")
+        return data
+    except Exception as e:  # noqa: BLE001
+        raise CmError(f"CMライブラリの一覧({INDEX_NAME})を読めません。直すか、別の名前にしてから、やりなおしてください({e})")
+
+
+def save_json(path, data):
+    """いったん別の名前で書いてから入れかえる(書いている途中で落ちても、前の中身が残る)"""
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8", newline="\n") as f:
+        json.dump(data, f, ensure_ascii=False, indent=1)
+    os.replace(tmp, path)
+
+
+def find_same(index, hashes, duration):
+    for item in index["items"]:
+        try:
+            known = [int(h, 16) for h in item["hashes"]]
+            if same_cm(hashes, duration, known, float(item["duration"])):
+                return item
+        except (KeyError, TypeError, ValueError):
+            continue
+    return None
+
+
+def next_folder_name(library, duration):
+    """新しい CM のフォルダの名前(cm_015s_0001 の形。すでにある番号の次)"""
+    prefix = f"cm_{int(round(duration)):03d}s_"
+    numbers = [0]
+    try:
+        for name in os.listdir(library):
+            m = re.fullmatch(r"cm_\d{3}s_(\d{4,})", name)
+            if m:
+                numbers.append(int(m.group(1)))
+    except OSError:
+        pass
+    return prefix + f"{max(numbers) + 1:04d}"
+
+
+def collect_cm(ffmpeg, src, start, end, library, meta, save_clip=False, log=lambda s: None, should_stop=lambda: False):
+    """
+    1本の CM(src の start〜end 秒)を、CMライブラリに記録する。
+    戻り値: {"status": "new" / "duplicate", "id": フォルダの名前, "count": 放送された回数}
+    同じ CM がすでにあれば、新しいフォルダは作らず、回数と最後の放送日だけを更新する。
+    """
+    duration = end - start
+    if duration < 1.0:
+        raise CmError("CM が短すぎます(1秒未満)")
+    os.makedirs(library, exist_ok=True)
+    index = load_index(library)
+    work = tempfile.mkdtemp(prefix=".collecting_", dir=library)      # 作りかけは、ここに。できあがったら名前を変える
+    try:
+        for number, t in enumerate(frame_times(start, end), 1):
+            if should_stop():
+                raise CmError("中止しました")
+            grab_frame(ffmpeg, src, t, os.path.join(work, f"{number:02d}.jpg"))
+        hashes = image_hashes(ffmpeg, os.path.join(work, "%02d.jpg"), FRAME_COUNT)
+        now = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        aired = meta.get("broadcast_date") or ""
+        seen = {"file": os.path.basename(src), "at": round(start, 2), "program": meta.get("program_name") or "",
+                "channel": meta.get("channel") or "", "date": aired, "collected": now}
+        known = find_same(index, hashes, duration)
+        if known is not None:
+            sources = known.setdefault("sources", [])
+            if not any(s.get("file") == seen["file"] and abs(float(s.get("at") or 0) - seen["at"]) < SAME_AIRING_SEC
+                       for s in sources):                # 同じ録画の同じ所を、2回数えない
+                sources.append(seen)
+                known["count"] = int(known.get("count", 1)) + 1
+                if aired and aired > str(known.get("last_date") or ""):
+                    known["last_date"] = aired
+                if aired and (not known.get("first_date") or aired < str(known["first_date"])):
+                    known["first_date"] = aired
+                save_json(os.path.join(library, INDEX_NAME), index)
+                info_path = os.path.join(library, known["id"], "info.json")
+                if os.path.isdir(os.path.dirname(info_path)):
+                    save_json(info_path, known)
+            log(f"収集済みの CM と同じでした: {known['id']}(放送 {known.get('count', 1)} 回)")
+            return {"status": "duplicate", "id": known["id"], "count": int(known.get("count", 1))}
+        if save_clip:
+            if should_stop():
+                raise CmError("中止しました")
+            ext = ".ts" if src.lower().endswith((".ts", ".m2ts", ".mts")) else ".mkv"
+            cmd = [ffmpeg, "-hide_banner", "-nostdin", "-y", "-loglevel", "error", "-ss", f"{start:.3f}", "-t", f"{duration:.3f}",
+                   "-i", src, "-map", "0:v:0", "-map", "0:a?", "-c", "copy", "-avoid_negative_ts", "make_zero",
+                   os.path.join(work, "clip" + ext)]
+            done = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, timeout=600, creationflags=_NO_WINDOW)
+            if done.returncode != 0:
+                log("動画の切りぬきは、できませんでした(画像だけ記録します): "
+                    + (done.stderr.decode("utf-8", errors="replace").strip().splitlines()[-1:] or [""])[0])
+                try:
+                    os.remove(os.path.join(work, "clip" + ext))
+                except OSError:
+                    pass
+        item = {"id": next_folder_name(library, duration), "duration": round(duration, 2),
+                "hashes": [f"{h:016x}" for h in hashes], "count": 1, "first_date": aired, "last_date": aired,
+                "ocr": "未実施", "text": "", "sources": [seen]}
+        save_json(os.path.join(work, "info.json"), item)
+        os.rename(work, os.path.join(library, item["id"]))
+        work = None
+        index["items"].append(item)
+        save_json(os.path.join(library, INDEX_NAME), index)
+        log(f"新しい CM を記録しました: {item['id']}({duration:.1f} 秒)")
+        return {"status": "new", "id": item["id"], "count": 1}
+    except OSError as e:
+        raise CmError(f"CMライブラリに書きこめませんでした: {e}")
+    finally:
+        if work and os.path.isdir(work):
+            shutil.rmtree(work, ignore_errors=True)                  # 作りかけは残さない
+
+
+def program_meta(app, app_module, path):
+    """番組名・チャンネル・放送日。本体の一覧に同じファイルの行があればそこから、無ければ対の csv から。分からなければ空"""
+    meta = {"program_name": "", "channel": "", "broadcast_date": ""}
+    try:
+        for row in getattr(app, "row_data", {}).values():
+            if os.path.normcase(str(row.get("path", ""))) == os.path.normcase(path):
+                for key in meta:
+                    meta[key] = str(row.get(key) or "")
+                break
+    except Exception:  # noqa: BLE001
+        pass
+    if not meta["program_name"]:
+        csv_path = os.path.splitext(path)[0] + ".csv"
+        try:
+            read = getattr(app_module, "read_program_info_from_sidecar_csv", None)
+            if callable(read) and os.path.isfile(csv_path):
+                name, date = read(csv_path)
+                meta["program_name"], meta["broadcast_date"] = name or "", date or ""
+            channel = getattr(app_module, "read_channel_from_sidecar_csv", None)
+            if callable(channel) and os.path.isfile(csv_path):
+                meta["channel"] = channel(csv_path, []) or ""
+        except Exception:  # noqa: BLE001
+            pass
+    if meta["channel"] in ("(不明)",):
+        meta["channel"] = ""
+    return meta
+
+
+def expand_paths(paths, extensions, skip_marks=()):
+    """選んだ・ドロップしたものから、対象のファイルの一覧を作る。フォルダは直下だけ。戻り値: (ファイル, 足さなかった個数)"""
+    files, ignored = [], 0
+
+    def wanted(path):
+        name = os.path.basename(path).lower()
+        return name.endswith(tuple(extensions)) and not any(mark in name for mark in skip_marks)
+
+    for raw in paths:
+        path = os.path.normpath(str(raw))
+        if os.path.isdir(path):
+            try:
+                names = sorted(os.listdir(path))
+            except OSError:
+                ignored += 1
+                continue
+            files += [os.path.join(path, n) for n in names if wanted(n) and os.path.isfile(os.path.join(path, n))]
+        elif os.path.isfile(path) and wanted(path):
+            files.append(path)
+        else:
+            ignored += 1
+    unique = []
+    for path in files:
+        if path not in unique:
+            unique.append(path)
+    return unique, ignored
+
+
+# ----------------------------------------------------------------------
+# 境目を直すときの、中身(画面とは切りはなしてある)
+# ----------------------------------------------------------------------
+BOUND_MIN_GAP = 1.0          # 境目どうしは、これより近づけない
+FRAME_STEP = 1001 / 30000    # 1コマぶんの秒数(放送の映像)
+
+
+class BlockModel:
+    """1つのブロックの、境目の並び(bounds)と、CM ごとの「収集する / しない」(keep)"""
+
+    def __init__(self, bounds, cuts, duration, keep=None):
+        self.cuts = list(cuts)
+        self.duration = float(duration)
+        self.bounds = clean_bounds(bounds, 0.0, self.duration, BOUND_MIN_GAP)
+        count = max(0, len(self.bounds) - 1)
+        self.keep = list(keep) if keep is not None and len(keep) == count else [True] * count
+
+    def segments(self):
+        return [{"start": a, "end": b, "keep": k} for a, b, k in zip(self.bounds, self.bounds[1:], self.keep)]
+
+    def _snap(self, t, snap):
+        return snap_time(t, self.cuts) if snap else t
+
+    def move(self, index, t, snap=True):
+        """境目を動かす(となりの境目は、こえない)。動かしたあとの時刻を返す"""
+        low = self.bounds[index - 1] + BOUND_MIN_GAP if index > 0 else 0.0
+        high = self.bounds[index + 1] - BOUND_MIN_GAP if index + 1 < len(self.bounds) else self.duration
+        if low > high:
+            return self.bounds[index]
+        target = self._snap(t, snap)
+        if not low <= target <= high:                # 吸いついた先が、となりをこえるなら、吸いつけない
+            target = min(max(t, low), high)
+        self.bounds[index] = round(target, 3)
+        return self.bounds[index]
+
+    def add(self, t, snap=True):
+        """境目を足す。足した番号を返す(ほかの境目に近すぎる・範囲の外なら None)"""
+        target = self._snap(t, snap)
+        for candidate in (target, t):
+            if 0.0 <= candidate <= self.duration and all(abs(candidate - b) >= BOUND_MIN_GAP for b in self.bounds):
+                break
+        else:
+            return None
+        candidate = round(candidate, 3)
+        index = sum(1 for b in self.bounds if b < candidate)
+        self.bounds.insert(index, candidate)
+        if len(self.bounds) == 2:
+            self.keep = [True]
+        elif index == 0:
+            self.keep.insert(0, True)
+        elif index == len(self.bounds) - 1:
+            self.keep.append(True)
+        else:
+            self.keep.insert(index, self.keep[index - 1])     # 2つに分かれた CM は、どちらも元の設定を受けつぐ
+        return index
+
+    def delete(self, index):
+        """境目を消す(2つより少なくは、できない)。消せたら True"""
+        if len(self.bounds) <= 2 or not 0 <= index < len(self.bounds):
+            return False
+        if index == 0:
+            del self.keep[0]
+        elif index == len(self.bounds) - 1:
+            del self.keep[-1]
+        else:
+            merged = self.keep[index - 1] or self.keep[index]
+            self.keep[index - 1:index + 1] = [merged]
+        del self.bounds[index]
+        return True
+
+    def quick(self, index, seconds):
+        """index 番の境目から seconds 秒うしろに、次の境目を置く。その境目の番号を返す(置けなければ None)"""
+        target = self._snap(self.bounds[index] + seconds, True)
+        for i, b in enumerate(self.bounds):
+            if abs(b - target) < BOUND_MIN_GAP:
+                return i                              # すでに境目がある
+        if target > self.duration:
+            return None
+        return self.add(target, snap=False)
+
+    def nearest(self, t):
+        return min(range(len(self.bounds)), key=lambda i: abs(self.bounds[i] - t)) if self.bounds else None
+
+
+def parse_range(text):
+    """「12:30-14:30」「12:30〜14:30」を (始まり, 終わり) の秒にする。読めなければ None"""
+    parts = re.split(r"\s*[-‐−–—~〜～]\s*", (text or "").strip())
+    if len(parts) != 2:
+        return None
+    start, end = parse_time(parts[0]), parse_time(parts[1])
+    if start is None or end is None or end - start < 2.0:
+        return None
+    return start, end
+
+
+def new_block(start, end, candidates=()):
+    """ブロックの入れもの。candidates(境目の候補)のうち、内側にあるものを、最初の境目にする"""
+    inner = [c["time"] for c in candidates if start + BOUND_MIN_GAP <= c["time"] <= end - BOUND_MIN_GAP]
+    bounds = clean_bounds([start] + inner + [end], start, end, BOUND_MIN_GAP)
+    return {"start": bounds[0], "end": bounds[-1], "bounds": bounds, "keep": [True] * (len(bounds) - 1),
+            "confirmed": False, "done": False, "state": "", "tag": ""}
+
+
+def block_state(block):
+    if block.get("state"):
+        return block["state"]
+    return "確定しました(まだ収集していません)" if block.get("confirmed") else "候補です。開いて、境目を確かめてください"
+
+
+# ----------------------------------------------------------------------
+# 画面
+# ----------------------------------------------------------------------
+WINDOW_TITLE = "CMを収集する"
+INTRO = ("録画から CM を見つけて、1本ずつ「CMライブラリ」に記録します(元の録画は読むだけで、変更しません)。\n"
+         "① 録画を足して「CMを探す」 → ② 見つかったブロックを開いて、CM の境目を直して確定する → ③「確定したCMを収集する」")
+WRAP = 1040
+PAD = 14                       # 時間の帯の、左右の余白
+LEGEND = ("水色 = 音の途切れ / 灰色の短い線 = 絵の切りかわり(濃いほど大きい) / 赤い線 = 境目 / "
+          "緑 = 5秒の倍数の長さ / 黄 = それ以外の長さ / 灰 = 収集しない")
+EDIT_HELP = ("境目(赤い線)はドラッグで動かせます。近くに絵の切りかわりがあれば、そこに吸いつきます(Shift を押しながらだと、吸いつきません)。\n"
+             "何もない所をダブルクリックで境目を足し、境目をダブルクリック(または右クリック・Delete)で消します。"
+             "← → で1コマずつ、Shift+← → で 0.5 秒ずつ動かせます。")
+
+
+def _make_window_classes(tk, ttk, messagebox, filedialog, simpledialog):
+    class BlockEditor(tk.Toplevel):
+        """1つのブロックを開いて、CM の境目を直す画面"""
+
+        def __init__(self, owner, file, block, ffmpeg, on_done):
+            super().__init__(owner)
+            self.owner, self.file, self.ffmpeg, self.on_done = owner, file, ffmpeg, on_done
+            self.title("CM の境目を直す - " + os.path.basename(file["path"]))
+            self.geometry("1080x760")
+            self.minsize(900, 600)
+            self.model = BlockModel(block["bounds"], file.get("cuts") or [], file["duration"], block.get("keep"))
+            self.silences = file.get("silences") or []
+            self.sel = 0 if self.model.bounds else None
+            self.view = self._full_view()
+            self._drag = None
+            self._closed = False
+            self._filling = False
+            self._jobs, self._results = queue.Queue(), queue.Queue()
+            self._pair_token, self._pair_after = 0, None
+            self._audio_token = 0
+            self._images = {}                        # 画面に出している画像(持っていないと、消えてしまう)
+            self._thumbs, self._thumb_asked, self._row_keys = {}, set(), []
+            self._tmp = tempfile.mkdtemp(prefix="cm_collector_")
+            self._serial = 0
+            self.sel_var = tk.StringVar(value="")
+            self.status_var = tk.StringVar(value="")
+
+            ttk.Label(self, padding=(10, 8, 10, 2), wraplength=WRAP, justify="left", text=EDIT_HELP).pack(fill=tk.X)
+            self.canvas = tk.Canvas(self, height=112, background="#ffffff", highlightthickness=1,
+                                    highlightbackground="#999999")
+            self.canvas.pack(fill=tk.X, padx=10, pady=(4, 0))
+            ttk.Label(self, padding=(10, 0), foreground="#666666", text=LEGEND).pack(fill=tk.X)
+
+            row = ttk.Frame(self, padding=(10, 6, 10, 0))
+            row.pack(fill=tk.X)
+            ttk.Button(row, text="全体を表示", command=self._view_all).pack(side=tk.LEFT)
+            ttk.Button(row, text="選んだ境目のまわりを拡大", command=self._view_zoom).pack(side=tk.LEFT, padx=(6, 0))
+            ttk.Label(row, textvariable=self.sel_var).pack(side=tk.LEFT, padx=(18, 0))
+            ttk.Button(row, text="◀ 1コマ", width=8, command=lambda: self._nudge(-FRAME_STEP)).pack(side=tk.LEFT, padx=(12, 0))
+            ttk.Button(row, text="1コマ ▶", width=8, command=lambda: self._nudge(FRAME_STEP)).pack(side=tk.LEFT, padx=(4, 0))
+            ttk.Button(row, text="この境目を消す", command=self._delete_selected).pack(side=tk.LEFT, padx=(12, 0))
+            ttk.Button(row, text="前後2秒を試聴 (P)", command=self._play).pack(side=tk.RIGHT)
+
+            row = ttk.Frame(self, padding=(10, 6, 10, 0))
+            row.pack(fill=tk.X)
+            ttk.Label(row, text="選んだ境目から").pack(side=tk.LEFT)
+            for seconds in QUICK_LENGTHS:
+                ttk.Button(row, text=f"ここから{seconds}秒", command=lambda s=seconds: self._quick(s)).pack(side=tk.LEFT, padx=(6, 0))
+            ttk.Label(row, text="の所に、次の境目を置きます", foreground="#666666").pack(side=tk.LEFT, padx=(8, 0))
+
+            mid = ttk.Frame(self, padding=(10, 8, 10, 0))
+            mid.pack(fill=tk.BOTH, expand=True)
+            left = ttk.Frame(mid)
+            left.pack(side=tk.LEFT, fill=tk.Y)
+            ttk.Label(left, text="境目の直前の絵").pack(anchor="w")
+            self.before_label = ttk.Label(left, text="(境目を選ぶと、ここに出ます)", width=46, anchor="center")
+            self.before_label.pack(anchor="w")
+            ttk.Label(left, text="境目の直後の絵").pack(anchor="w", pady=(8, 0))
+            self.after_label = ttk.Label(left, text="", width=46, anchor="center")
+            self.after_label.pack(anchor="w")
+            right = ttk.Frame(mid)
+            right.pack(side=tk.LEFT, fill=tk.BOTH, expand=True, padx=(12, 0))
+            try:
+                ttk.Style(self).configure("CmCollector.Treeview", rowheight=58)
+            except tk.TclError:
+                pass
+            columns = (("no", "番号", 50), ("start", "始まり", 90), ("end", "終わり", 90), ("length", "長さ", 80),
+                       ("keep", "収集", 110))
+            self.tree = ttk.Treeview(right, columns=[c[0] for c in columns], show="tree headings", selectmode="browse",
+                                     style="CmCollector.Treeview")
+            self.tree.heading("#0", text="絵(まん中)")
+            self.tree.column("#0", width=120, anchor="w", stretch=False)
+            for key, label, width in columns:
+                self.tree.heading(key, text=label)
+                self.tree.column(key, width=width, anchor="w")
+            scroll = ttk.Scrollbar(right, orient="vertical", command=self.tree.yview)
+            self.tree.configure(yscrollcommand=scroll.set)
+            self.tree.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+            scroll.pack(side=tk.LEFT, fill=tk.Y)
+            self.tree.tag_configure("skip", foreground="#888888")
+            self.tree.tag_configure("odd", background="#ffeb9c")
+            self.tree.bind("<<TreeviewSelect>>", lambda e: self._on_list_select())
+            self.tree.bind("<Double-Button-1>", lambda e: self._toggle_keep())
+
+            bottom = ttk.Frame(self, padding=(10, 8, 10, 10))
+            bottom.pack(fill=tk.X)
+            ttk.Button(bottom, text="選んだ CM を 収集する / しない", command=self._toggle_keep).pack(side=tk.LEFT)
+            ttk.Label(bottom, textvariable=self.status_var, foreground="#666666").pack(side=tk.LEFT, padx=(12, 0))
+            ttk.Button(bottom, text="キャンセル", command=self._close).pack(side=tk.RIGHT)
+            ttk.Button(bottom, text="この内容で確定する", command=self._confirm).pack(side=tk.RIGHT, padx=(0, 6))
+
+            self.canvas.bind("<Configure>", lambda e: self._redraw())
+            self.canvas.bind("<Button-1>", self._on_press)
+            self.canvas.bind("<B1-Motion>", self._on_motion)
+            self.canvas.bind("<ButtonRelease-1>", self._on_release)
+            self.canvas.bind("<Double-Button-1>", self._on_double)
+            self.canvas.bind("<Button-3>", self._on_right)
+            self.bind("<Left>", lambda e: self._nudge(-FRAME_STEP))
+            self.bind("<Right>", lambda e: self._nudge(FRAME_STEP))
+            self.bind("<Shift-Left>", lambda e: self._nudge(-0.5))
+            self.bind("<Shift-Right>", lambda e: self._nudge(0.5))
+            self.bind("<Delete>", lambda e: self._delete_selected())
+            self.bind("<Key-p>", lambda e: self._play())
+            self.bind("<Key-P>", lambda e: self._play())
+            self.bind("<Destroy>", self._on_destroy)
+            self.protocol("WM_DELETE_WINDOW", self._close)
+
+            self._thread = threading.Thread(target=self._serve, daemon=True)
+            self._thread.start()
+            self._refresh_list()
+            self._changed(list_too=False)
+            self.after(120, self._poll)
+            try:
+                self.transient(owner)
+                self.grab_set()
+            except tk.TclError:
+                pass
+
+        # ---- 時間の帯
+        def _full_view(self):
+            bounds = self.model.bounds or [0.0, self.model.duration]
+            margin = max(4.0, (bounds[-1] - bounds[0]) * 0.06)
+            return max(0.0, bounds[0] - margin), min(self.model.duration, bounds[-1] + margin)
+
+        def _width(self):
+            try:
+                return max(200, int(self.canvas.winfo_width()))
+            except (tk.TclError, TypeError, ValueError):
+                return 1000
+
+        def _x(self, t):
+            a, b = self.view
+            return PAD + (t - a) / max(0.001, b - a) * (self._width() - 2 * PAD)
+
+        def _t(self, x):
+            a, b = self.view
+            return a + (x - PAD) / max(1, self._width() - 2 * PAD) * (b - a)
+
+        def _hit(self, x):
+            """x の近く(6ドット以内)にある境目の番号。無ければ None"""
+            near = [(abs(self._x(b) - x), i) for i, b in enumerate(self.model.bounds) if abs(self._x(b) - x) <= 6]
+            return min(near)[1] if near else None
+
+        def _redraw(self):
+            c = self.canvas
+            c.delete("all")
+            a, b = self.view
+            span = max(0.001, b - a)
+            width = self._width()
+            step = next((s for s in (1, 2, 5, 10, 30, 60, 120, 300, 600) if span / s <= 12), 1800)
+            tick = -(-a // step) * step
+            while tick <= b:
+                x = self._x(tick)
+                c.create_line(x, 16, x, 104, fill="#eeeeee")
+                c.create_text(x, 8, text=time_text(tick), fill="#666666", font=("TkDefaultFont", 8))
+                tick += step
+            for start, end in self.silences:
+                if end >= a and start <= b:
+                    c.create_rectangle(self._x(max(start, a)), 20, max(self._x(min(end, b)), self._x(max(start, a)) + 1), 36,
+                                       fill="#b7d7f5", outline="")
+            for t, score in self.model.cuts:
+                if a <= t <= b:
+                    strong = score >= SCENE_STRONG
+                    c.create_line(self._x(t), 38 if strong else 44, self._x(t), 58, fill="#444444" if strong else "#aaaaaa")
+            for number, seg in enumerate(self.model.segments(), 1):
+                if seg["end"] < a or seg["start"] > b:
+                    continue
+                x1, x2 = self._x(max(seg["start"], a)), self._x(min(seg["end"], b))
+                length = seg["end"] - seg["start"]
+                fill = "#dddddd" if not seg["keep"] else ("#c6efce" if on_grid(length) else "#ffeb9c")
+                c.create_rectangle(x1, 64, x2, 98, fill=fill, outline="#999999")
+                if x2 - x1 > 44:
+                    c.create_text((x1 + x2) / 2, 81, text=f"{number}: {length:.1f}秒", fill="#333333")
+            for i, t in enumerate(self.model.bounds):
+                if a - 0.001 <= t <= b + 0.001:
+                    x = self._x(t)
+                    chosen = i == self.sel
+                    color = "#0050c8" if chosen else "#d00000"
+                    c.create_line(x, 18, x, 104, fill=color, width=3 if chosen else 2)
+                    c.create_polygon(x - 5, 16, x + 5, 16, x, 24, fill=color, outline="")
+            c.create_rectangle(1, 1, width - 1, 110, outline="")
+
+        def _show(self, t):
+            """t が帯の外なら、見える所まで帯を広げる"""
+            a, b = self.view
+            if t < a or t > b:
+                self.view = (max(0.0, min(a, t - 4.0)), min(self.model.duration, max(b, t + 4.0)))
+
+        def _view_all(self):
+            self.view = self._full_view()
+            self._redraw()
+
+        def _view_zoom(self):
+            if self.sel is None:
+                return
+            t = self.model.bounds[self.sel]
+            self.view = (max(0.0, t - 8.0), min(self.model.duration, t + 8.0))
+            self._redraw()
+
+        # ---- 操作
+        def _changed(self, list_too=True):
+            """境目を変えたあと・選びなおしたあとに呼ぶ"""
+            if self.sel is not None and self.sel >= len(self.model.bounds):
+                self.sel = len(self.model.bounds) - 1 if self.model.bounds else None
+            if self.sel is None:
+                self.sel_var.set("境目を選んでいません")
+            else:
+                self.sel_var.set(f"選んだ境目: {time_text(self.model.bounds[self.sel], 2)}")
+            self._redraw()
+            if list_too:
+                self._refresh_list()
+            self._ask_pair()
+
+        def _select(self, index):
+            self.sel = index
+            if index is not None:
+                self._show(self.model.bounds[index])
+            self._changed(list_too=False)
+            self._mark_list()
+
+        def _on_press(self, event):
+            self.canvas.focus_set()
+            index = self._hit(event.x)
+            if index is None:
+                return
+            self._drag = index
+            self._select(index)
+
+        def _on_motion(self, event):
+            if self._drag is None:
+                return
+            snap = not (event.state & 0x0001)        # Shift を押している間は、吸いつけない
+            self.model.move(self._drag, self._t(event.x), snap=snap)
+            self._changed(list_too=False)
+
+        def _on_release(self, event):
+            if self._drag is not None:
+                self._drag = None
+                self._refresh_list()
+
+        def _on_double(self, event):
+            self._drag = None
+            index = self._hit(event.x)
+            if index is not None:
+                self._delete(index)
+                return
+            added = self.model.add(self._t(event.x), snap=not (event.state & 0x0001))
+            if added is None:
+                self.status_var.set("ほかの境目に近すぎるので、足せませんでした")
+                return
+            self.status_var.set("")
+            self.sel = added
+            self._changed()
+
+        def _on_right(self, event):
+            index = self._hit(event.x)
+            if index is not None:
+                self._delete(index)
+
+        def _delete(self, index):
+            if not self.model.delete(index):
+                self.status_var.set("境目は、2つより少なくはできません")
+                return
+            self.status_var.set("")
+            self.sel = min(index, len(self.model.bounds) - 1)
+            self._changed()
+
+        def _delete_selected(self):
+            if self.sel is not None:
+                self._delete(self.sel)
+
+        def _nudge(self, seconds):
+            if self.sel is None:
+                return
+            self.model.move(self.sel, self.model.bounds[self.sel] + seconds, snap=False)
+            self._show(self.model.bounds[self.sel])
+            self._changed()
+
+        def _quick(self, seconds):
+            if self.sel is None:
+                self.status_var.set("先に、境目を選んでください")
+                return
+            index = self.model.quick(self.sel, seconds)
+            if index is None:
+                self.status_var.set("ファイルの終わりをこえるので、置けませんでした")
+                return
+            self.status_var.set("")
+            self.sel = index
+            self._show(self.model.bounds[index])
+            self._changed()
+
+        # ---- CM の一覧
+        def _refresh_list(self):
+            self._filling = True
+            try:
+                self.tree.delete(*self.tree.get_children())
+                self._row_keys = []
+                for number, seg in enumerate(self.model.segments(), 1):
+                    length = seg["end"] - seg["start"]
+                    key = (round(seg["start"], 1), round(seg["end"], 1))
+                    self._row_keys.append(key)
+                    tags = ("skip",) if not seg["keep"] else (() if on_grid(length) else ("odd",))
+                    options = {"image": self._thumbs[key]} if key in self._thumbs else {}
+                    self.tree.insert("", tk.END, iid=str(number - 1), text="", tags=tags, values=(
+                        number, time_text(seg["start"], 2), time_text(seg["end"], 2), f"{length:.2f} 秒",
+                        "収集する" if seg["keep"] else "収集しない"), **options)
+                    if key not in self._thumbs and key not in self._thumb_asked:
+                        self._thumb_asked.add(key)
+                        self._jobs.put(("thumb", key, (seg["start"] + seg["end"]) / 2))
+            finally:
+                self._filling = False
+            self._mark_list()
+
+        def _mark_list(self):
+            """選んでいる境目から始まる CM を、一覧でも選ぶ"""
+            self._filling = True
+            try:
+                row = str(self.sel) if self.sel is not None else ""
+                if row and self.tree.exists(row):
+                    self.tree.selection_set(row)
+                    self.tree.see(row)
+            finally:
+                self._filling = False
+
+        def _on_list_select(self):
+            if self._filling:
+                return
+            chosen = self.tree.selection()
+            if not chosen:
+                return
+            index = int(chosen[0])
+            if index != self.sel and index < len(self.model.bounds):
+                self.sel = index
+                self._show(self.model.bounds[index])
+                self._changed(list_too=False)
+
+        def _toggle_keep(self):
+            chosen = self.tree.selection()
+            if not chosen:
+                return
+            index = int(chosen[0])
+            if index < len(self.model.keep):
+                self.model.keep[index] = not self.model.keep[index]
+                self._redraw()
+                self._refresh_list()
+
+        # ---- 絵と音(裏で作って、できたら画面に出す)
+        def _ask_pair(self):
+            self._pair_token += 1
+            if self._pair_after is not None:
+                try:
+                    self.after_cancel(self._pair_after)
+                except Exception:  # noqa: BLE001
+                    pass
+                self._pair_after = None
+            if self.sel is None:
+                return
+            token, t = self._pair_token, self.model.bounds[self.sel]
+            self._pair_after = self.after(250, lambda: self._jobs.put(("pair", token, t)))
+
+        def _play(self):
+            if self.sel is None:
+                return
+            if sys.platform != "win32":
+                self.status_var.set("試聴は、Windows でだけ使えます")
+                return
+            self._audio_token += 1
+            self.status_var.set("試聴の準備をしています...")
+            self._jobs.put(("audio", self._audio_token, self.model.bounds[self.sel]))
+
+        def _new_file(self, ext):
+            self._serial += 1
+            return os.path.join(self._tmp, f"{self._serial:05d}{ext}")
+
+        def _serve(self):
+            """絵と音を作る係(別スレッド)。画面にはさわらず、できたものを _results に入れるだけ"""
+            while True:
+                job = self._jobs.get()
+                if job is None or self._closed:
+                    return
+                kind, token, t = job
+                try:
+                    if kind == "pair":
+                        if token != self._pair_token:
+                            continue                   # もう別の所を選んでいる
+                        before, after = self._new_file(".png"), self._new_file(".png")
+                        grab_frame(self.ffmpeg, self.file["path"], max(0.0, t - 0.10), before, width=368, deinterlace=True)
+                        grab_frame(self.ffmpeg, self.file["path"], min(self.model.duration - 0.05, t + 0.07), after,
+                                   width=368, deinterlace=True)
+                        self._results.put(("pair", token, before, after))
+                    elif kind == "thumb":
+                        path = self._new_file(".png")
+                        grab_frame(self.ffmpeg, self.file["path"], t, path, width=96, deinterlace=True)
+                        self._results.put(("thumb", token, path))
+                    elif kind == "audio":
+                        if token != self._audio_token:
+                            continue
+                        path = self._new_file(".wav")
+                        start = max(0.0, t - 2.0)
+                        cmd = [self.ffmpeg, "-hide_banner", "-nostdin", "-y", "-loglevel", "error", "-ss", f"{start:.3f}",
+                               "-t", f"{t + 2.0 - start:.3f}", "-i", self.file["path"], "-map", "0:a:0", "-vn",
+                               "-ac", "2", "-ar", "44100", "-c:a", "pcm_s16le", path]
+                        done = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, timeout=60,
+                                              creationflags=_NO_WINDOW)
+                        if done.returncode != 0 or not os.path.isfile(path):
+                            raise CmError("音を取り出せませんでした")
+                        self._results.put(("audio", token, path))
+                except CmError as e:
+                    self._results.put(("error", kind, str(e)))
+                except Exception as e:  # noqa: BLE001
+                    self._results.put(("error", kind, f"{type(e).__name__}: {e}"))
+
+        def _poll(self):
+            if self._closed:
+                return
+            try:
+                self._drain()
+            except Exception as e:  # noqa: BLE001
+                try:
+                    self.status_var.set(f"画面の更新で失敗しました: {type(e).__name__}: {e}")
+                except Exception:  # noqa: BLE001
+                    pass
+            finally:
+                if not self._closed:
+                    try:
+                        self.after(120, self._poll)
+                    except Exception:  # noqa: BLE001
+                        pass                             # 画面がもう無い
+
+        def _drain(self):
+            try:
+                while True:
+                    kind, *rest = self._results.get_nowait()
+                    if kind == "pair":
+                        token, before, after = rest
+                        if token == self._pair_token:
+                            self._images["before"] = tk.PhotoImage(master=self, file=before)
+                            self._images["after"] = tk.PhotoImage(master=self, file=after)
+                            self.before_label.configure(image=self._images["before"], text="", width=0)
+                            self.after_label.configure(image=self._images["after"], text="", width=0)
+                        self._forget(before, after)
+                    elif kind == "thumb":
+                        key, path = rest
+                        self._thumbs[key] = tk.PhotoImage(master=self, file=path)
+                        self._forget(path)
+                        for row, row_key in enumerate(self._row_keys):
+                            if row_key == key and self.tree.exists(str(row)):
+                                self.tree.item(str(row), image=self._thumbs[key])
+                    elif kind == "audio":
+                        token, path = rest
+                        if token == self._audio_token:
+                            import winsound
+                            winsound.PlaySound(path, winsound.SND_FILENAME | winsound.SND_ASYNC | winsound.SND_NODEFAULT)
+                            self.status_var.set("境目の前後2秒を再生しています")
+                    elif kind == "error":
+                        if rest[0] != "thumb":
+                            self.status_var.set(rest[1])
+            except queue.Empty:
+                pass
+
+        @staticmethod
+        def _forget(*paths):
+            for path in paths:                           # 読みこみ終わった絵のファイルは、すぐ消す
+                try:
+                    os.remove(path)
+                except OSError:
+                    pass
+
+        # ---- 閉じる
+        def _confirm(self):
+            if len(self.model.bounds) < 2 or not any(self.model.keep):
+                messagebox.showinfo(WINDOW_TITLE, "収集する CM が1本もありません。", parent=self)
+                return
+            odd = sum(1 for seg in self.model.segments() if seg["keep"] and not on_grid(seg["end"] - seg["start"]))
+            if odd and not messagebox.askyesno(
+                    WINDOW_TITLE, f"長さが 5秒の倍数になっていない CM が {odd} 本あります(一覧で黄色の行)。\nこのまま確定しますか?",
+                    parent=self):
+                return
+            bounds, keep = list(self.model.bounds), list(self.model.keep)
+            self._close()
+            self.on_done(bounds, keep)
+
+        def _cleanup(self):
+            self._closed = True
+            self._jobs.put(None)
+            if sys.platform == "win32":
+                try:
+                    import winsound
+                    winsound.PlaySound(None, winsound.SND_PURGE)
+                except Exception:  # noqa: BLE001
+                    pass
+            tmp, self._tmp = self._tmp, None
+            if tmp:
+                shutil.rmtree(tmp, ignore_errors=True)
+
+        def _on_destroy(self, event):
+            if event.widget is self:
+                self._cleanup()
+
+        def _close(self):
+            if self._closed:
+                return
+            self._cleanup()
+            try:
+                self.grab_release()
+            except tk.TclError:
+                pass
+            self.destroy()
+
+    class CollectorWindow(tk.Toplevel):
+        """録画を足して、CM のブロックを探し、確定したものを収集する画面"""
+
+        def __init__(self, host, app_module):
+            super().__init__(host.app)
+            self.host, self.app_module = host, app_module
+            self.title(WINDOW_TITLE)
+            self.geometry("1100x640")
+            self.minsize(900, 440)
+            self._queue = queue.Queue()
+            self._worker = None                    # 本体は、閉じるときにこの2つ(_worker / _request_stop)を見る
+            self._stop = False
+            self._proc = None
+            self._closed = False
+            self._editor = None
+            self.files = []                        # [{"path", "duration", "cuts", "silences", "candidates", "blocks", "state", "tag"}]
+            self.status_var = tk.StringVar(value="録画(ts / m2ts / mp4 / mkv)を足して、「CMを探す」を押してください")
+            self.hint_var = tk.StringVar(value="")
+            self.library_var = tk.StringVar(value=str(host.settings.get(SETTING_LIBRARY, "") or ""))
+            self.clip_var = tk.BooleanVar(value=bool(host.settings.get(SETTING_CLIP, False)))
+
+            ttk.Label(self, padding=(10, 10, 10, 4), wraplength=WRAP, justify="left", text=INTRO).pack(fill=tk.X)
+            options = ttk.Frame(self, padding=(10, 2))
+            options.pack(fill=tk.X)
+            ttk.Label(options, text="CMライブラリ(記録する場所):").pack(side=tk.LEFT)
+            ttk.Entry(options, textvariable=self.library_var).pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(6, 0))
+            ttk.Button(options, text="選ぶ...", command=self._choose_library).pack(side=tk.LEFT, padx=(6, 0))
+            ttk.Button(options, text="開く", command=self._open_library).pack(side=tk.LEFT, padx=(6, 0))
+            options = ttk.Frame(self, padding=(10, 2))
+            options.pack(fill=tk.X)
+            ttk.Checkbutton(options, text="CM の動画も残す(エンコードしなおさない切りぬき。頭が少し手前から始まることがあります)",
+                            variable=self.clip_var).pack(side=tk.LEFT)
+
+            mid = ttk.Frame(self, padding=(10, 4))
+            mid.pack(fill=tk.BOTH, expand=True)
+            columns = (("range", "場所(長さ)", 230), ("count", "CM", 110), ("state", "状態", 380))
+            self.tree = ttk.Treeview(mid, columns=[c[0] for c in columns], show="tree headings", selectmode="browse")
+            self.tree.heading("#0", text="録画 / ブロック")
+            self.tree.column("#0", width=340, anchor="w")
+            for key, label, width in columns:
+                self.tree.heading(key, text=label)
+                self.tree.column(key, width=width, anchor="w")
+            scroll = ttk.Scrollbar(mid, orient="vertical", command=self.tree.yview)
+            self.tree.configure(yscrollcommand=scroll.set)
+            self.tree.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+            scroll.pack(side=tk.LEFT, fill=tk.Y)
+            self.tree.tag_configure("ok", background="#c6efce", foreground="#006100")
+            self.tree.tag_configure("ng", background="#ffc7ce", foreground="#9c0006")
+            self.tree.tag_configure("warn", background="#ffeb9c", foreground="#7f6000")
+            self.tree.bind("<<TreeviewSelect>>", lambda e: self._update_buttons())
+            self.tree.bind("<Double-Button-1>", lambda e: self._open_editor())
+            ttk.Label(self, textvariable=self.hint_var, padding=(10, 0), foreground="#666666",
+                      wraplength=WRAP, justify="left").pack(fill=tk.X)
+
+            ops = ttk.Frame(self, padding=(10, 6, 10, 0))
+            ops.pack(fill=tk.X)
+            self.add_button = ttk.Button(ops, text="ファイルを選ぶ...", command=self._choose)
+            self.add_button.pack(side=tk.LEFT)
+            self.app_button = ttk.Button(ops, text="本体の一覧で選んでいる行を足す", command=self._add_from_app)
+            self.app_button.pack(side=tk.LEFT, padx=(6, 0))
+            self.clear_button = ttk.Button(ops, text="一覧を空にする", command=self._clear)
+            self.clear_button.pack(side=tk.LEFT, padx=(6, 0))
+            ttk.Button(ops, text="閉じる", command=self._close).pack(side=tk.RIGHT)
+            ops = ttk.Frame(self, padding=(10, 6))
+            ops.pack(fill=tk.X)
+            self.find_button = ttk.Button(ops, text="① CMを探す", command=self._start_find)
+            self.find_button.pack(side=tk.LEFT)
+            self.edit_button = ttk.Button(ops, text="② ブロックを開く(境目を直す)...", command=self._open_editor)
+            self.edit_button.pack(side=tk.LEFT, padx=(6, 0))
+            self.manual_button = ttk.Button(ops, text="ブロックを手で足す...", command=self._add_block)
+            self.manual_button.pack(side=tk.LEFT, padx=(6, 0))
+            self.drop_button = ttk.Button(ops, text="ブロックを外す", command=self._remove_block)
+            self.drop_button.pack(side=tk.LEFT, padx=(6, 0))
+            self.collect_button = ttk.Button(ops, text="③ 確定したCMを収集する", command=self._start_collect)
+            self.collect_button.pack(side=tk.LEFT, padx=(18, 0))
+            self.stop_button = ttk.Button(ops, text="中止", command=self._request_stop)
+            self.stop_button.pack(side=tk.LEFT, padx=(6, 0))
+
+            bottom = ttk.Frame(self, padding=(10, 0, 10, 10))
+            bottom.pack(fill=tk.X)
+            self.progress = ttk.Progressbar(bottom, mode="determinate", maximum=100)
+            self.progress.pack(fill=tk.X)
+            ttk.Label(bottom, textvariable=self.status_var, wraplength=WRAP, justify="left").pack(anchor="w", pady=(2, 0))
+
+            self.protocol("WM_DELETE_WINDOW", self._close)
+            self._setup_dnd()
+            self._update_buttons()
+            self.after(150, self._poll)
+
+        # ---- 部品
+        def _busy(self):
+            return self._worker is not None and self._worker.is_alive()
+
+        def _selected(self):
+            """選んでいる行。(録画の番号, ブロックの番号 か None)。何も選んでいなければ (None, None)"""
+            chosen = self.tree.selection()
+            m = re.fullmatch(r"f(\d+)(?:b(\d+))?", chosen[0]) if chosen else None
+            if not m or int(m.group(1)) >= len(self.files):
+                return None, None
+            n = int(m.group(1))
+            b = int(m.group(2)) if m.group(2) is not None else None
+            if b is not None and b >= len(self.files[n]["blocks"]):
+                b = None
+            return n, b
+
+        def _ready_blocks(self):
+            return [(n, b) for n, file in enumerate(self.files) for b, block in enumerate(file["blocks"])
+                    if block.get("confirmed") and not block.get("done")]
+
+        def _update_buttons(self):
+            busy = self._busy()
+            n, b = self._selected()
+
+            def enable(button, on):
+                button.state(["!disabled" if on else "disabled"])
+            for button in (self.add_button, self.app_button, self.clear_button):
+                enable(button, not busy)
+            enable(self.find_button, not busy and any(not f.get("detected") for f in self.files))
+            enable(self.edit_button, not busy and b is not None)
+            enable(self.drop_button, not busy and b is not None)
+            enable(self.manual_button, not busy and n is not None)
+            enable(self.collect_button, not busy and bool(self._ready_blocks()))
+            enable(self.stop_button, busy)
+
+        def _refresh_file(self, n, keep_selection=None):
+            file = self.files[n]
+            iid = f"f{n}"
+            length = time_text(file["duration"]) if file.get("duration") else ""
+            values = (length, f"ブロック {len(file['blocks'])} 個" if file.get("duration") else "", file.get("state", ""))
+            tag = file.get("tag", "")
+            if self.tree.exists(iid):
+                self.tree.delete(*self.tree.get_children(iid))
+                self.tree.item(iid, values=values, tags=((tag,) if tag else ()))
+            else:
+                self.tree.insert("", tk.END, iid=iid, text=os.path.basename(file["path"]), values=values, open=True,
+                                 tags=((tag,) if tag else ()))
+            for b, block in enumerate(file["blocks"]):
+                kept = sum(1 for k in block["keep"] if k)
+                tag = block.get("tag") or ("warn" if block.get("confirmed") and not block.get("done") else "")
+                self.tree.insert(iid, tk.END, iid=f"f{n}b{b}", text=f"ブロック {b + 1}", tags=((tag,) if tag else ()), values=(
+                    f"{time_text(block['start'])} 〜 {time_text(block['end'])}({time_text(block['end'] - block['start'])})",
+                    f"{kept} 本", block_state(block)))
+            if keep_selection and self.tree.exists(keep_selection):
+                self.tree.selection_set(keep_selection)
+                self.tree.see(keep_selection)
+
+        def _setup_dnd(self):
+            """ドラッグ&ドロップ(本体のツールの画面と同じく、tkinterdnd2 が入っているときだけ使える)"""
+            try:
+                from tkinterdnd2 import TkinterDnD, DND_FILES  # type: ignore
+                TkinterDnD._require(self)
+                self.tree.drop_target_register(DND_FILES)
+                self.tree.dnd_bind("<<Drop>>", self._on_drop)
+                self.hint_var.set("一覧にファイル(またはフォルダ)をドラッグ&ドロップしても追加できます")
+            except Exception:  # noqa: BLE001
+                self.hint_var.set("ドラッグ&ドロップを使うには、コマンドプロンプトで  pip install tkinterdnd2  を実行して"
+                                  "再起動してください(使わなくても、「ファイルを選ぶ」から追加できます)")
+
+        def _on_drop(self, event):
+            try:
+                dropped = list(self.tk.splitlist(event.data))
+            except tk.TclError:
+                dropped = [event.data]
+            self.add_paths(dropped)
+
+        def _choose(self):
+            if self._busy():
+                return
+            pattern = " ".join("*" + ext for ext in EXTENSIONS)
+            chosen = filedialog.askopenfilenames(parent=self, title="録画を選ぶ(複数選べます)",
+                                                 filetypes=[("録画・動画", pattern), ("すべてのファイル", "*.*")])
+            self.add_paths(list(chosen or ()))
+
+        def _add_from_app(self):
+            """本体の一覧で選んでいる行のファイルを足す"""
+            paths = []
+            try:
+                app = self.host.app
+                for iid in app.tree.selection():
+                    path = (app.row_data.get(iid) or {}).get("path")
+                    if path:
+                        paths.append(path)
+            except Exception:  # noqa: BLE001
+                paths = []
+            if not paths:
+                messagebox.showinfo(WINDOW_TITLE, "本体の一覧で、行を選んでから押してください。", parent=self)
+                return
+            self.add_paths(paths)
+
+        def add_paths(self, paths):
+            if self._busy():
+                return
+            files, ignored = expand_paths(paths, EXTENSIONS)
+            known = {os.path.normcase(f["path"]) for f in self.files}
+            added = 0
+            for path in files:
+                if os.path.normcase(path) not in known:
+                    known.add(os.path.normcase(path))
+                    self.files.append({"path": path, "duration": None, "cuts": [], "silences": [], "candidates": [],
+                                       "blocks": [], "state": "まだ探していません", "tag": ""})
+                    self._refresh_file(len(self.files) - 1)
+                    added += 1
+            if added or ignored:
+                self.status_var.set(f"{added} 本を足しました" + (f"(対象ではない {ignored} 個は足していません)" if ignored else ""))
+            self._update_buttons()
+
+        def _clear(self):
+            if self._busy():
+                return
+            if any(block.get("confirmed") and not block.get("done") for f in self.files for block in f["blocks"]) and \
+                    not messagebox.askyesno(WINDOW_TITLE, "確定したのに、まだ収集していないブロックがあります。\n一覧を空にしますか?", parent=self):
+                return
+            self.files = []
+            self.tree.delete(*self.tree.get_children())
+            try:
+                while True:
+                    self._queue.get_nowait()             # 前の処理の、まだ画面に出していない知らせは捨てる
+            except queue.Empty:
+                pass
+            self.progress.configure(value=0)
+            self._update_buttons()
+
+        # ---- CMライブラリ
+        def _choose_library(self):
+            chosen = filedialog.askdirectory(parent=self, title="CMライブラリのフォルダを選ぶ",
+                                             initialdir=self.library_var.get().strip() or None)
+            if chosen:
+                self.library_var.set(os.path.normpath(chosen))
+                self._save_options()
+
+        def _open_library(self):
+            library = self.library_var.get().strip()
+            if not library or not os.path.isdir(library):
+                messagebox.showinfo(WINDOW_TITLE, "CMライブラリのフォルダが、まだありません。", parent=self)
+                return
+            try:
+                os.startfile(library)  # type: ignore[attr-defined]
+            except Exception as e:  # noqa: BLE001
+                messagebox.showerror(WINDOW_TITLE, f"開けませんでした。\n{e}", parent=self)
+
+        def _save_options(self):
+            self.host.settings[SETTING_LIBRARY] = self.library_var.get().strip()
+            self.host.settings[SETTING_CLIP] = bool(self.clip_var.get())
+            try:
+                self.host.save_settings()
+            except Exception:  # noqa: BLE001
+                pass
+
+        def _tool(self, name):
+            path = find_tool(self.app_module, name)
+            if not path:
+                messagebox.showerror(WINDOW_TITLE, name + " が見つかりません。\n「ツール」→「環境セットアップ...」で確かめてください。",
+                                     parent=self)
+            return path
+
+        # ---- ① 探す
+        def _start_find(self):
+            if self._busy():
+                return
+            todo = [n for n, f in enumerate(self.files) if not f.get("detected")]
+            if not todo:
+                return
+            ffmpeg, ffprobe = self._tool("ffmpeg"), None
+            if ffmpeg:
+                ffprobe = self._tool("ffprobe")
+            if not ffmpeg or not ffprobe:
+                return
+            self._stop = False
+            self._worker = threading.Thread(target=self._work_find, args=(todo, ffmpeg, ffprobe), daemon=True)
+            self._worker.start()
+            self._update_buttons()
+
+        def _work_find(self, todo, ffmpeg, ffprobe):
+            found = failed = 0
+            for count, n in enumerate(todo, 1):
+                if self._stop:
+                    break
+                path = self.files[n]["path"]
+                name = os.path.basename(path)
+                self._queue.put(("file", n, {"state": "探しています...", "tag": ""}))
+                self._queue.put(("status", f"{count} / {len(todo)} 本目を読んでいます: {name}"))
+                self._queue.put(("progress", 0.0))
+                self.host.log(LOG_PREFIX + f"探します: {path}")
+                try:
+                    info = probe(ffprobe, path)
+                    silences, cuts = detect(ffmpeg, path, info["duration"],
+                                            progress=lambda f: self._queue.put(("progress", f)),
+                                            should_stop=lambda: self._stop,
+                                            on_process=lambda proc: setattr(self, "_proc", proc))
+                    candidates = boundary_candidates(silences, cuts)
+                    blocks = [new_block(b["start"], b["end"], [{"time": t} for t in b["bounds"]]) for b in find_blocks(candidates)]
+                    total = sum(len(b["keep"]) for b in blocks)
+                    state = (f"CM らしい所が {len(blocks)} か所(あわせて {total} 本)見つかりました" if blocks
+                             else "CM らしい所は、見つかりませんでした(「ブロックを手で足す」で、場所を決められます)")
+                    update = {"duration": info["duration"], "silences": silences, "cuts": cuts, "candidates": candidates,
+                              "blocks": blocks, "state": state, "tag": "", "detected": True}
+                    found += len(blocks)
+                except CmError as e:
+                    if self._stop:                       # 中止は、失敗に数えない
+                        update = {"state": "中止しました", "tag": ""}
+                    else:
+                        update = {"state": "調べられませんでした: " + str(e), "tag": "ng"}
+                        failed += 1
+                except Exception as e:  # noqa: BLE001
+                    update = {"state": f"調べられませんでした: {type(e).__name__}: {e}", "tag": "ng"}
+                    failed += 1
+                finally:
+                    self._proc = None
+                self.host.log(LOG_PREFIX + f"{name}: {update['state']}")
+                self._queue.put(("file", n, update))
+            text = (f"探し終わりました。ブロック {found} か所" + (f" / 調べられなかった {failed} 本" if failed else "")
+                    + ("(途中で中止しました)" if self._stop else "")
+                    + ("。ブロックを選んで「ブロックを開く」で、境目を確かめてください" if found else ""))
+            self._queue.put(("status", text))
+
+        # ---- ② 直す
+        def _open_editor(self):
+            if self._busy():
+                return
+            n, b = self._selected()
+            if b is None:
+                return
+            file = self.files[n]
+            if not file.get("duration") or not os.path.isfile(file["path"]):
+                messagebox.showerror(WINDOW_TITLE, "録画のファイルが見つかりません。", parent=self)
+                return
+            ffmpeg = self._tool("ffmpeg")
+            if not ffmpeg:
+                return
+            block = file["blocks"][b]
+
+            def done(bounds, keep):
+                block.update({"start": bounds[0], "end": bounds[-1], "bounds": bounds, "keep": keep, "confirmed": True,
+                              "done": False, "state": "", "tag": ""})
+                self._editor = None
+                if not self._closed:
+                    self._refresh_file(n, keep_selection=f"f{n}b{b}")
+                    self.status_var.set("確定しました。「確定したCMを収集する」で、CMライブラリに記録します")
+                    self._update_buttons()
+            self._editor = BlockEditor(self, file, block, ffmpeg, done)
+
+        def _add_block(self):
+            if self._busy():
+                return
+            n, _b = self._selected()
+            if n is None:
+                return
+            file = self.files[n]
+            if not file.get("duration"):
+                ffprobe = self._tool("ffprobe")
+                if not ffprobe:
+                    return
+                try:
+                    file["duration"] = probe(ffprobe, file["path"])["duration"]
+                    file["state"] = "まだ探していません(ブロックは、手で足したものだけです)"
+                except CmError as e:
+                    messagebox.showerror(WINDOW_TITLE, str(e), parent=self)
+                    return
+            text = simpledialog.askstring(
+                WINDOW_TITLE, "CM がつながっている所の、始まりと終わりを入れてください。\n"
+                f"例: 12:30-14:30(この録画の長さは {time_text(file['duration'])} です)", parent=self)
+            if text is None:
+                return
+            span = parse_range(text)
+            if span is None or span[1] > file["duration"] + 0.5:
+                messagebox.showerror(WINDOW_TITLE, "読めませんでした。「12:30-14:30」のように、始まりと終わりを - でつないで入れてください"
+                                                   "(終わりは、録画の長さまで)。", parent=self)
+                return
+            start, end = span[0], min(span[1], file["duration"])
+            cuts = file.get("cuts") or []
+            block = new_block(snap_time(start, cuts), snap_time(end, cuts), file.get("candidates") or [])
+            block["manual"] = True
+            file["blocks"].append(block)
+            file["blocks"].sort(key=lambda x: x["start"])
+            b = file["blocks"].index(block)
+            self._refresh_file(n, keep_selection=f"f{n}b{b}")
+            self._update_buttons()
+
+        def _remove_block(self):
+            if self._busy():
+                return
+            n, b = self._selected()
+            if b is None:
+                return
+            del self.files[n]["blocks"][b]
+            self._refresh_file(n, keep_selection=f"f{n}")
+            self._update_buttons()
+
+        # ---- ③ 収集する
+        def _start_collect(self):
+            if self._busy():
+                return
+            todo = self._ready_blocks()
+            if not todo:
+                return
+            library = self.library_var.get().strip()
+            if not library:
+                messagebox.showinfo(WINDOW_TITLE, "先に、CMライブラリ(記録する場所)のフォルダを決めてください。", parent=self)
+                self._choose_library()
+                library = self.library_var.get().strip()
+                if not library:
+                    return
+            library = os.path.abspath(library)
+            try:
+                os.makedirs(library, exist_ok=True)
+                load_index(library)
+            except (OSError, CmError) as e:
+                messagebox.showerror(WINDOW_TITLE, f"CMライブラリを使えません。\n{e}", parent=self)
+                return
+            ffmpeg = self._tool("ffmpeg")
+            if not ffmpeg:
+                return
+            self._save_options()
+            self._stop = False
+            self._worker = threading.Thread(target=self._work_collect, daemon=True,
+                                            args=(todo, ffmpeg, library, bool(self.clip_var.get())))
+            self._worker.start()
+            self._update_buttons()
+
+        def _work_collect(self, todo, ffmpeg, library, save_clip):
+            def log(line):
+                self.host.log(LOG_PREFIX + line)
+            jobs = [(n, b, seg) for n, b in todo for seg in BlockModel(
+                self.files[n]["blocks"][b]["bounds"], [], self.files[n]["duration"],
+                self.files[n]["blocks"][b]["keep"]).segments() if seg["keep"]]
+            total = {"new": 0, "duplicate": 0, "ng": 0}
+            done_jobs = 0
+            for n, b in todo:
+                if self._stop:
+                    break
+                file = self.files[n]
+                name = os.path.basename(file["path"])
+                meta = program_meta(self.host.app, self.app_module, file["path"])
+                counts = {"new": 0, "duplicate": 0, "ng": 0}
+                self._queue.put(("block", n, b, {"state": "収集しています...", "tag": ""}))
+                for _n, _b, seg in [j for j in jobs if j[0] == n and j[1] == b]:
+                    if self._stop:
+                        break
+                    self._queue.put(("status", f"{done_jobs + 1} / {len(jobs)} 本目を収集しています: {name} "
+                                               f"{time_text(seg['start'])}〜({seg['end'] - seg['start']:.1f} 秒)"))
+                    try:
+                        result = collect_cm(ffmpeg, file["path"], seg["start"], seg["end"], library, meta,
+                                            save_clip=save_clip, log=log, should_stop=lambda: self._stop)
+                        counts[result["status"]] += 1
+                    except CmError as e:
+                        if self._stop:
+                            break
+                        counts["ng"] += 1
+                        log(f"収集できませんでした({name} {time_text(seg['start'])}〜): {e}")
+                    except Exception as e:  # noqa: BLE001
+                        counts["ng"] += 1
+                        log(f"収集できませんでした({name} {time_text(seg['start'])}〜): {type(e).__name__}: {e}")
+                    done_jobs += 1
+                    self._queue.put(("progress", done_jobs / max(1, len(jobs))))
+                for key in total:
+                    total[key] += counts[key]
+                text = f"新しい CM {counts['new']} 本 / 重複 {counts['duplicate']} 本" + (f" / 失敗 {counts['ng']} 本" if counts["ng"] else "")
+                if self._stop:
+                    update = {"state": "中止しました(ここまで: " + text + ")。もう一度収集すると、続きから記録します", "tag": ""}
+                elif counts["ng"]:
+                    update = {"state": "収集しました: " + text + "(失敗の理由は、本体のログにあります)", "tag": "ng"}
+                else:
+                    update = {"state": "収集しました: " + text, "tag": "ok", "done": True}
+                self._queue.put(("block", n, b, update))
+            text = (f"収集が終わりました。新しい CM {total['new']} 本 / 重複(回数だけ更新){total['duplicate']} 本"
+                    + (f" / 失敗 {total['ng']} 本" if total["ng"] else "") + ("(途中で中止しました)" if self._stop else ""))
+            self._queue.put(("status", text))
+            log(text)
+
+        def _request_stop(self):
+            """中止(本体を閉じるときにも呼ばれる)"""
+            if self._busy():
+                self._stop = True
+                self.status_var.set("中止しています...")
+                proc = self._proc
+                if proc is not None:
+                    try:
+                        proc.kill()
+                    except Exception:  # noqa: BLE001
+                        pass
+
+        def _poll(self):
+            """裏の処理からの知らせを、画面に出す。途中で失敗しても、次の回は必ず動かす(ここが止まると、画面が固まったままになる)"""
+            if self._closed:
+                return
+            try:
+                self._drain()
+            except Exception as e:  # noqa: BLE001
+                try:
+                    self.host.log(f"[プラグイン] 画面の更新で失敗しました: {type(e).__name__}: {e}")
+                except Exception:  # noqa: BLE001
+                    pass
+            finally:
+                if not self._closed:
+                    try:
+                        self._update_buttons()
+                        self.after(150, self._poll)
+                    except Exception:  # noqa: BLE001
+                        pass                             # 画面がもう無い
+
+        def _drain(self):
+            try:
+                while True:
+                    kind, *rest = self._queue.get_nowait()
+                    if kind == "status":
+                        self.status_var.set(rest[0])
+                    elif kind == "progress":
+                        self.progress.configure(value=rest[0] * 100.0)
+                    elif kind == "file":
+                        n, update = rest
+                        if n >= len(self.files):
+                            continue                     # 一覧を空にしたあとに届いた、古い知らせ
+                        if "blocks" in update:           # 手で足した・確定したブロックは残し、重ならない候補だけを足す
+                            mine = [x for x in self.files[n]["blocks"] if x.get("manual") or x.get("confirmed")]
+                            update["blocks"] = sorted(mine + [x for x in update["blocks"] if not any(
+                                x["start"] < y["end"] and y["start"] < x["end"] for y in mine)], key=lambda x: x["start"])
+                        self.files[n].update(update)
+                        self._refresh_file(n)
+                    elif kind == "block":
+                        n, b, update = rest
+                        if n >= len(self.files) or b >= len(self.files[n]["blocks"]):
+                            continue
+                        self.files[n]["blocks"][b].update(update)
+                        self._refresh_file(n, keep_selection=(self.tree.selection() or (None,))[0])
+            except queue.Empty:
+                pass
+
+        def _close(self):
+            if self._busy():
+                if not messagebox.askyesno("確認", "処理の途中です。中止して閉じますか?\n(作りかけの記録は、残しません)", parent=self):
+                    return
+                self._request_stop()
+                self._worker.join(timeout=10)
+            elif self._ready_blocks() and not messagebox.askyesno(
+                    "確認", "確定したのに、まだ収集していないブロックがあります。\n収集せずに閉じますか?", parent=self):
+                return
+            editor = self._editor
+            if editor is not None:
+                try:
+                    editor._close()
+                except Exception:  # noqa: BLE001
+                    pass
+            self._closed = True
+            self.destroy()
+
+    return CollectorWindow
+
+
+def register(host):
+    """起動時に、本体から1回呼ばれる"""
+    import tkinter as tk
+    from tkinter import ttk, messagebox, filedialog, simpledialog
+
+    app_module = sys.modules.get(type(host.app).__module__)
+    if app_module is None:                       # 見つからないときは、本体の関数の置き場所から直接たどる
+        import types
+        app_module = types.SimpleNamespace(**getattr(type(host.app).__init__, "__globals__", {}))
+    window_class = _make_window_classes(tk, ttk, messagebox, filedialog, simpledialog)
+    state = {"window": None}
+
+    def open_window():
+        window = state["window"]
+        try:
+            if window is not None and window.winfo_exists():
+                window.lift()
+                window.focus_force()
+                return
+        except tk.TclError:
+            pass
+        state["window"] = window_class(host, app_module)
+
+    host.add_tool_menu_item(MENU_LABEL, open_window)

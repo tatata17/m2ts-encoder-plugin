@@ -24,6 +24,7 @@ PLUGINS = [                                    # (ファイル, 一覧に出す�
     ("audio_balance_fix_plugin.py", "左右の音量差を直す"),
     ("interleave_fix_plugin.py", "音声の並びを直す"),
     ("ts_drop_check_plugin.py", "録画の傷を調べる"),
+    ("cm_collector_plugin.py", "CMを収集する"),
 ]
 VERSION_LINE = re.compile(r'^PLUGIN_VERSION\s*=\s*["\']([0-9][0-9.]*)["\']', re.MULTILINE)
 
