@@ -37,7 +37,7 @@ import threading
 import time
 
 PLUGIN_API_VERSION = 1
-PLUGIN_VERSION = "2026.12.03.1"
+PLUGIN_VERSION = "2026.12.03.2"
 
 MENU_LABEL = "読みにくいディスクを ISO に救い出す..."
 LOG_PREFIX = "[ディスク救出] "
@@ -250,7 +250,7 @@ def strip_of(states, columns=400):
 # 救い出す
 # ----------------------------------------------------------------------
 def rescue(device, iso_path, retries=2, states=None, report=lambda phase, states: None, should_stop=lambda: False,
-           log=lambda s: None):
+           log=lambda s: None, reading=lambda sector: None):
     """
     device のセクタを、iso_path に写し取る。states(前の続き)があれば、読めた所は読みなおさない。
     戻り値: states(セクタごとの状態)。中止しても、そこまでの states を返す。
@@ -273,6 +273,7 @@ def rescue(device, iso_path, retries=2, states=None, report=lambda phase, states
         out.write(data)
 
     def try_read(sector, count):
+        reading(sector)                                  # いま、どこを読もうとしているか(ドライブが粘っているとき、画面に出す)
         try:
             data = device.read(sector, count)
         except OSError:
@@ -282,7 +283,9 @@ def rescue(device, iso_path, retries=2, states=None, report=lambda phase, states
         return True
 
     try:
+        report("ISO の入れものを作っています(出力先によっては、少しかかります)", states)
         out.truncate(total * SECTOR)                    # 先に、ディスクと同じ大きさにしておく(読めない所は 0 のまま)
+        report("速く読んでいます", states)
         # ---- 1. 速く読む
         position, skip = 0, BLOCK
         while position < total and not should_stop():
@@ -459,6 +462,8 @@ def _make_window_class(tk, ttk, messagebox, filedialog):
             self._device = None
             self._closed = False
             self._last_summary = ""
+            self._reading = None                   # (読もうとしているセクタ, 読みはじめた時刻)
+            self._phase = ""
             self.test_source = None                # 確認用: ドライブのかわりに読むファイル
             settings = host.settings
             self.drive_var = tk.StringVar(value="")
@@ -625,16 +630,17 @@ def _make_window_class(tk, ttk, messagebox, filedialog):
                 except OSError:
                     pass
                 log(f"始めます: {source} → {iso_path}({need // 1048576:,} MB)" + ("。続きから" if states is not None else ""))
-                shown = [0.0]
+                shown = [0.0, ""]
 
                 def report(phase, current):
                     now = time.monotonic()
-                    if now - shown[0] < 1.0:
-                        return
-                    shown[0] = now
+                    if now - shown[0] < 1.0 and phase == shown[1]:
+                        return                           # 1秒に1回まで(段階が変わったときは、すぐ出す)
+                    shown[0], shown[1] = now, phase
                     self._queue.put(("progress", phase, counts(current), strip_of(current)))
                 states = rescue(device, iso_path, retries=retries, states=states, report=report,
-                                should_stop=lambda: self._stop, log=log)
+                                should_stop=lambda: self._stop, log=log,
+                                reading=lambda sector: setattr(self, "_reading", (sector, time.monotonic())))
                 self._queue.put(("progress", "", counts(states), strip_of(states)))
                 text = summary(states, iso_path)
                 c = counts(states)
@@ -658,6 +664,7 @@ def _make_window_class(tk, ttk, messagebox, filedialog):
                 log(f"できませんでした: {type(e).__name__}: {e}")
             finally:
                 self._device = None
+                self._reading = None
                 if device is not None:
                     device.close()
 
@@ -706,6 +713,11 @@ def _make_window_class(tk, ttk, messagebox, filedialog):
                         pass                             # 画面がもう無い
 
         def _drain(self):
+            reading = self._reading
+            if reading is not None and not self._stop and time.monotonic() - reading[1] >= 3.0:
+                # ドライブが、読めない所で粘っている: 止まったわけではないことを、出しておく
+                self.status_var.set(f"{self._phase or '読んでいます'}... {reading[0] * SECTOR // 1048576:,} MB の所で、ドライブの返事を "
+                                    f"{int(time.monotonic() - reading[1])} 秒 待っています(傷のある所では、1か所に数十秒かかることがあります)")
             try:
                 while True:
                     kind, *rest = self._queue.get_nowait()
@@ -720,6 +732,7 @@ def _make_window_class(tk, ttk, messagebox, filedialog):
                             f"({c['good'] * 100 / max(1, c['total']):.2f}%)   読めなかった {c['bad']:,} セクタ   "
                             f"後まわし・まだ {c['later'] + c['untried']:,} セクタ")
                         if phase:
+                            self._phase = phase
                             self.status_var.set(phase + "...")
                     elif kind == "done":
                         text, head = rest
