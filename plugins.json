@@ -45,16 +45,16 @@
     {
       "file": "cm_collector_plugin.py",
       "title": "CMを収集する",
-      "version": "2026.12.02.3",
-      "sha256": "66aaaa18e9e55f7d779df0a51a9b4fe7f49207b97cee366284ce67d7ecc1112a",
-      "notes": "画面の更新: ボタンの更新で失敗しても、画面が固まらないようにしました"
+      "version": "2026.12.02.4",
+      "sha256": "7770f262a778e6168edb8a9831ac418d958730c8e1865699faa791f4c8c2c568",
+      "notes": "境目を直す画面の一覧で、Shift+↑↓ で範囲を選べるようにしました(Ctrl+A で全部)"
     },
     {
       "file": "dvd_iso_encode_plugin.py",
       "title": "DVD の ISO をエンコードする",
-      "version": "2026.12.02.4",
-      "sha256": "6aabba749dad983fc3fdf99209f441c9561e274cbf974dd6acb6d6dd8e0df626",
-      "notes": "一覧の「エンコード / する」を「取り出す / ✔」に直しました(無変換のときにも合う言い方に)"
+      "version": "2026.12.02.5",
+      "sha256": "931cdd9d3a28d93d84468b9274ffbed7e0ccb44761a09b52f80694e1bcd00838",
+      "notes": "一覧で、Shift+↑↓ で範囲を選べるようにしました(Ctrl+A で全部)"
     }
   ]
 }

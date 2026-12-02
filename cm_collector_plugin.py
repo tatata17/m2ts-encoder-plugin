@@ -68,7 +68,7 @@ import threading
 import time
 
 PLUGIN_API_VERSION = 1
-PLUGIN_VERSION = "2026.12.02.3"
+PLUGIN_VERSION = "2026.12.02.4"
 
 MENU_LABEL = "CMを収集する..."
 LOG_PREFIX = "[CM収集] "
@@ -1119,6 +1119,51 @@ EDIT_HELP_FULL = ("境目(赤い線)はドラッグで動かせます。近く�
 EDIT_HELP = "境目(赤い線)はドラッグで動かし、ダブルクリックで足したり消したりします。P で境目の前後を、Enter で選んだ CM を再生して確かめられます。"
 
 
+def enable_range_keys(tree):
+    """
+    一覧で、Shift+↑↓ で範囲を広げて選べるようにする(Tk の一覧は、Shift+クリックにしか対応していないため)。
+    Ctrl+A で、ぜんぶ選ぶ。
+    """
+    state = {"anchor": None}
+
+    def rows(parent=""):
+        result = []
+        for item in tree.get_children(parent):
+            result.append(item)
+            if tree.item(item, "open"):
+                result.extend(rows(item))
+        return result
+
+    def extend(step):
+        order = rows()
+        current = tree.focus() or (tree.selection() or order[:1] or [""])[0]
+        if not order or current not in order:
+            return "break"
+        if state["anchor"] not in order or state["anchor"] not in tree.selection():
+            state["anchor"] = current
+        target = order[max(0, min(len(order) - 1, order.index(current) + step))]
+        low, high = sorted((order.index(state["anchor"]), order.index(target)))
+        tree.selection_set(order[low:high + 1])
+        tree.focus(target)
+        tree.see(target)
+        return "break"
+
+    def forget(_event=None):
+        state["anchor"] = None
+
+    def select_all(_event=None):
+        tree.selection_set(rows())
+        return "break"
+
+    tree.bind("<Shift-Down>", lambda e: extend(1))
+    tree.bind("<Shift-Up>", lambda e: extend(-1))
+    tree.bind("<Button-1>", forget, add="+")
+    tree.bind("<Down>", forget, add="+")
+    tree.bind("<Up>", forget, add="+")
+    tree.bind("<Control-a>", select_all)
+    tree.bind("<Control-A>", select_all)
+
+
 def _make_window_classes(tk, ttk, messagebox, filedialog, simpledialog):
     class BlockEditor(tk.Toplevel):
         """1つのブロックを開いて、CM の境目を直す画面"""
@@ -1225,6 +1270,7 @@ def _make_window_classes(tk, ttk, messagebox, filedialog, simpledialog):
             self.tree.tag_configure("odd", background="#ffeb9c")
             self.tree.bind("<<TreeviewSelect>>", lambda e: self._on_list_select())
             self.tree.bind("<Double-Button-1>", lambda e: self._toggle_keep())
+            enable_range_keys(self.tree)
             self.tree.bind("<Delete>", lambda e: (self._remove_rows(), "break")[1])   # 一覧の上では、境目ではなく CM を外す
             self.menu = tk.Menu(self, tearoff=0)
             self.menu.add_command(label="選んだ CM をつなげる", command=self._join)
