@@ -31,6 +31,10 @@ mkv / mp4 にします。ISO は、マウントも展開もせずに、そのま
   ・マルチアングルのタイトルは、1つめのアングルだけを取り出します(うまく取り出せないことがあります)。
   ・ブルーレイの ISO は、対象外です。
 
+時刻のつなぎ: DVD は、場面のかたまりごとに、時刻が 0 に戻ることがあります(録画機で作った DVD では、数分ごと)。
+        そのまま ffmpeg に渡すと、音がずれたり、処理が乱れたりすることがあるので、渡す前に、時刻が1本につながるように
+        書きかえます(映像・音声・字幕に同じだけ足すので、音ずれは起きません。時刻のほかは、変えません)。
+
 しくみ: ISO の中の VIDEO_TS.IFO / VTS_xx_0.IFO(目次)を自前で読み、タイトルの映像が入っている場所(セクタ)だけを、
         ffmpeg にそのまま流しこみます。チャプターの一覧だけ、Windows の一時フォルダに小さなファイルを作り、終わったら消します。
 
@@ -54,7 +58,7 @@ import threading
 import time
 
 PLUGIN_API_VERSION = 1
-PLUGIN_VERSION = "2026.12.02.7"
+PLUGIN_VERSION = "2026.12.03.1"
 
 MENU_LABEL = "DVD の ISO をエンコードする..."
 LOG_PREFIX = "[DVD] "
@@ -345,6 +349,75 @@ def read_ranges(parts, ranges, should_stop=lambda: False, chunk=4 * 1024 * 1024)
 
 
 # ----------------------------------------------------------------------
+# 時刻をつなぐ
+# ----------------------------------------------------------------------
+_TICKS = 1 << 33                      # DVD の時刻(1秒 = 90000)は、33ビットで1周する
+
+
+def _stamp_get(b, at):
+    return ((b[at] >> 1) & 7) << 30 | b[at + 1] << 22 | (b[at + 2] >> 1) << 15 | b[at + 3] << 7 | b[at + 4] >> 1
+
+
+def _stamp_put(b, at, value):
+    b[at] = (b[at] & 0xF1) | ((value >> 30) & 7) << 1
+    b[at + 1] = (value >> 22) & 0xFF
+    b[at + 2] = ((value >> 15) & 0x7F) << 1 | 1
+    b[at + 3] = (value >> 7) & 0xFF
+    b[at + 4] = (value & 0x7F) << 1 | 1
+
+
+def continuous_time(chunks, info=None):
+    """
+    DVD の映像は、場面のかたまり(セル・VOB)ごとに、時刻が 0 に戻ることがある(録画機で作った DVD では、数分ごと)。
+    そのまま ffmpeg に渡すと、戻るたびに ffmpeg が時刻を直そうとして、版によっては音がずれたり、処理が乱れたりする。
+    そこで、渡す前に、時刻が1本につながるように書きかえる。
+
+    しくみ: DVD は、0.5秒ほどのかたまり(VOBU)ごとに、先頭に案内のセクタ(NAV パック)があり、そのかたまりの絵が
+    「いつから・いつまで」出るかが書いてある。前のかたまりの「いつまで」と、次の「いつから」が離れていたら、
+    その差を、以後の映像・音声・字幕の時刻ぜんぶに足す(プレーヤーが、つなぎ目でやっているのと同じこと)。
+    映像・音声・字幕に同じだけ足すので、音ずれは起きない。データの中身は、時刻のほかは変えない。
+    info を渡すと、info["joins"] に、つないだ回数を入れる。
+    """
+    offset, expected, joins = 0, None, 0
+    for data in chunks:
+        if len(data) % SECTOR:
+            yield data                                   # セクタの区切りに合っていない(ふつうは無い)。さわらない
+            continue
+        block = None
+        for o in range(0, len(data), SECTOR):
+            if data[o + 17] == 0xBB and data[o + 14:o + 17] == b"\x00\x00\x01":
+                # 案内のセクタ: 00 00 01 BB(システムヘッダー)のあとに、00 00 01 BF(案内 PCI)が来る
+                at = o + 20 + (data[o + 18] << 8 | data[o + 19])
+                if data[at:at + 4] == b"\x00\x00\x01\xbf" and data[at + 6] == 0:
+                    start = int.from_bytes(data[at + 19:at + 23], "big")
+                    end = int.from_bytes(data[at + 23:at + 27], "big")
+                    if expected is not None and abs(start + offset - expected) > 45000:   # 0.5秒より大きく飛んだ
+                        offset = expected - start
+                        joins += 1
+                    expected = end + offset
+                continue
+            if offset == 0 or data[o + 14:o + 17] != b"\x00\x00\x01":
+                continue
+            if block is None:
+                block = bytearray(data)
+            at = o + 14
+            limit = o + SECTOR - 9
+            while at < limit and block[at] == 0 and block[at + 1] == 0 and block[at + 2] == 1:
+                kind = block[at + 3]
+                length = block[at + 4] << 8 | block[at + 5]
+                if (kind == 0xBD or 0xC0 <= kind <= 0xEF) and block[at + 6] & 0xC0 == 0x80:
+                    flags = block[at + 7] >> 6
+                    if flags >= 2:
+                        _stamp_put(block, at + 9, (_stamp_get(block, at + 9) + offset) % _TICKS)
+                    if flags == 3:
+                        _stamp_put(block, at + 14, (_stamp_get(block, at + 14) + offset) % _TICKS)
+                at += 6 + length
+        yield bytes(block) if block is not None else data
+    if info is not None:
+        info["joins"] = joins
+
+
+# ----------------------------------------------------------------------
 # 目次(IFO)を読む
 # ----------------------------------------------------------------------
 def _bcd(value):
@@ -566,7 +639,7 @@ def probe_streams(ffprobe, title, size, should_stop=lambda: False):
     def feed():
         sent = 0
         try:
-            for data in read_ranges(title["parts"], title["ranges"], should_stop):
+            for data in continuous_time(read_ranges(title["parts"], title["ranges"], should_stop)):
                 proc.stdin.write(data)
                 sent += len(data)
                 if sent >= size + 4 * 1024 * 1024:
@@ -742,7 +815,7 @@ def encode_title(ffmpeg, ffprobe, title, dst, mode, encoder_args, to_aac=False, 
 
         def feed():
             try:
-                for data in read_ranges(title["parts"], title["ranges"], should_stop, chunk=1024 * 1024):
+                for data in continuous_time(read_ranges(title["parts"], title["ranges"], should_stop, chunk=1024 * 1024), state):
                     proc.stdin.write(data)
                     state["fed"] += len(data)
                     state["active"] = time.monotonic()    # ffmpeg が受けとった = 進んでいる
@@ -813,6 +886,8 @@ def encode_title(ffmpeg, ffprobe, title, dst, mode, encoder_args, to_aac=False, 
                            f"{total // 1048576:,} MB、{time_text(state['out'])} の所)" + (": " + " / ".join(tail) if tail else ""))
         if feed_error:
             raise DvdError(feed_error[0])
+        if state.get("joins"):
+            log(f"時刻が途中で 0 に戻る所が {state['joins']} か所あったので、1本につないでから渡しました")
         if proc.returncode != 0 or not os.path.isfile(tmp) or os.path.getsize(tmp) == 0:
             tail = [x for x in errors if x.strip()][-3:]
             raise DvdError("ffmpeg が失敗しました: " + (" / ".join(tail) or f"終了コード {proc.returncode}"))
