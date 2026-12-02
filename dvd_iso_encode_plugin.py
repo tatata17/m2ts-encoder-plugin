@@ -20,6 +20,11 @@ mkv / mp4 にします。ISO は、マウントも展開もせずに、そのま
 残すもの: 音声は全トラック(日本語・英語などの言語の名前つき)、チャプター、字幕(画像の字幕。mkv のときだけ。色は DVD の指定どおり)。
 縦横比は、DVD の指定(16:9 / 4:3)を、そのまま付けます(映像は引きのばさず、再生するときに正しい形になります)。
 
+目次(IFO)が壊れている・コピーできなかったとき:
+  DVD には、目次の控え(.BUP)が必ず入っているので、IFO が使えなければ BUP を使います。
+  どちらも使えないときは、その タイトルセットの VOB(VTS_xx_1.VOB〜)を、そのままつないだ1本として出します
+  (チャプター・音声の言語の名前・字幕は付きません。長さは見つもりです)。VOB が無いものは、取り出せません。
+
 できないもの:
   ・コピーガード(CSS など)のかかった ISO は、読めません。中身が暗号化されているのを見つけたら、そのタイトルは「読めません」と出して、
     手を付けません(ガードを外すことは、しません)。
@@ -48,7 +53,7 @@ import tempfile
 import threading
 
 PLUGIN_API_VERSION = 1
-PLUGIN_VERSION = "2026.12.02.2"
+PLUGIN_VERSION = "2026.12.02.3"
 
 MENU_LABEL = "DVD の ISO をエンコードする..."
 LOG_PREFIX = "[DVD] "
@@ -110,8 +115,8 @@ class IsoSource:
                     self._scan(f)
         except OSError as e:
             raise DvdError(f"ISO を開けませんでした: {e}")
-        if "VIDEO_TS.IFO" not in self.files:
-            raise DvdError("DVD-Video の ISO ではないようです(VIDEO_TS.IFO が見つかりません)")
+        if not {"VIDEO_TS.IFO", "VIDEO_TS.BUP"} & set(self.files) and not vts_numbers(self.files):
+            raise DvdError("DVD-Video の ISO ではないようです(VIDEO_TS.IFO も、VTS_xx_1.VOB も見つかりません)")
 
     def _read_iso9660(self, f):
         f.seek(16 * SECTOR)
@@ -165,18 +170,22 @@ class IsoSource:
             f.seek(position)
             return f.read(size)
 
+    def vob_parts(self, vts):
+        """本編の VOB(VTS_xx_1.VOB〜)の場所。無ければ空"""
+        return [(self.path,) + self.files[n] for n in (f"VTS_{vts:02d}_{i}.VOB" for i in range(1, 10)) if n in self.files]
+
     def title_set(self, vts, start_sector):
         """
         タイトルセット vts の目次(VTS_xx_0.IFO)と、本編の VOB(VTS_xx_1.VOB〜 をつないだもの)の場所。
         戻り値: (IFO の中身, [(ファイル, その中での位置, 大きさ)…])
         """
         ifo_name = f"VTS_{vts:02d}_0.IFO"
-        if ifo_name in self.files:
-            ifo = self.read(ifo_name)
-            vobs = [self.files[n] for n in (f"VTS_{vts:02d}_{i}.VOB" for i in range(1, 10)) if n in self.files]
-            if not vobs:
-                raise DvdError(f"VTS_{vts:02d}_1.VOB が見つかりません")
-            return ifo, [(self.path, position, size) for position, size in vobs]
+        if ifo_name in self.files or ifo_name[:-3] + "BUP" in self.files or self.vob_parts(vts):
+            ifo = read_ifo(self, ifo_name, b"DVDVIDEO-VTS")
+            parts = self.vob_parts(vts)
+            if not parts:
+                raise DvdError(f"VTS_{vts:02d}_1.VOB がありません(映像のファイルが、コピーできていないようです)")
+            return ifo, parts
         # 目次が無い ISO: VIDEO_TS.IFO に書いてある「タイトルセットの始まり」から、たどる
         base = getattr(self, "vmg_sector", self.files["VIDEO_TS.IFO"][0] // SECTOR)
         with open(self.path, "rb") as f:
@@ -206,8 +215,8 @@ class FolderSource:
             self.files = {n.upper(): os.path.join(self.folder, n) for n in os.listdir(self.folder)}
         except OSError as e:
             raise DvdError(f"フォルダを開けませんでした: {e}")
-        if "VIDEO_TS.IFO" not in self.files:
-            raise DvdError("VIDEO_TS フォルダではないようです(VIDEO_TS.IFO が見つかりません)")
+        if not {"VIDEO_TS.IFO", "VIDEO_TS.BUP"} & set(self.files) and not vts_numbers(self.files):
+            raise DvdError("VIDEO_TS フォルダではないようです(VIDEO_TS.IFO も、VTS_xx_1.VOB も見つかりません)")
 
     def read(self, name):
         if name not in self.files:
@@ -218,12 +227,75 @@ class FolderSource:
         except OSError as e:
             raise DvdError(f"{name} を読めませんでした: {e}")
 
+    def vob_parts(self, vts):
+        """本編の VOB(VTS_xx_1.VOB〜)の場所。無ければ空"""
+        result = []
+        for name in (f"VTS_{vts:02d}_{i}.VOB" for i in range(1, 10)):
+            if name in self.files:
+                try:
+                    result.append((self.files[name], 0, os.path.getsize(self.files[name])))
+                except OSError:
+                    break
+        return result
+
     def title_set(self, vts, start_sector):
-        ifo = self.read(f"VTS_{vts:02d}_0.IFO")
-        vobs = [self.files[n] for n in (f"VTS_{vts:02d}_{i}.VOB" for i in range(1, 10)) if n in self.files]
-        if not vobs:
-            raise DvdError(f"VTS_{vts:02d}_1.VOB が見つかりません")
-        return ifo, [(path, 0, os.path.getsize(path)) for path in vobs]
+        ifo = read_ifo(self, f"VTS_{vts:02d}_0.IFO", b"DVDVIDEO-VTS")
+        parts = self.vob_parts(vts)
+        if not parts:
+            raise DvdError(f"VTS_{vts:02d}_1.VOB がありません(映像のファイルが、コピーできていないようです)")
+        return ifo, parts
+
+
+def vts_numbers(files):
+    """ファイルの名前から、本編の VOB(VTS_xx_1.VOB)がある タイトルセットの番号を拾う"""
+    return sorted({int(m.group(1)) for m in (re.fullmatch(r"VTS_(\d\d)_1\.VOB", name) for name in files) if m})
+
+
+def read_ifo(source, name, magic):
+    """
+    目次(IFO)を読む。無い・壊れているときは、DVD に必ず入っている控え(同じ中身の .BUP)を使う。
+    どちらも使えなければ DvdError
+    """
+    reasons = []
+    for candidate in (name, name[:-3] + "BUP"):
+        if candidate not in source.files:
+            reasons.append(f"{candidate} がありません")
+            continue
+        try:
+            data = source.read(candidate)
+        except (DvdError, OSError) as e:
+            reasons.append(f"{candidate} を読めません({e})")
+            continue
+        if data[:12] == magic and len(data) >= SECTOR:
+            return data
+        reasons.append(f"{candidate} が壊れています")
+    raise DvdError("目次が使えません: " + " / ".join(reasons))
+
+
+def _scr_seconds(block):
+    """セクタの先頭に入っている時計(SCR)を、秒にする。読めなければ None"""
+    if len(block) < 10 or block[:4] != b"\x00\x00\x01\xba" or block[4] >> 6 != 1:
+        return None
+    base = ((block[4] & 0x38) << 27) | ((block[4] & 0x03) << 28) | (block[5] << 20) | ((block[6] & 0xF8) << 12) \
+        | ((block[6] & 0x03) << 13) | (block[7] << 5) | (block[8] >> 3)
+    return base / 90000.0
+
+
+def raw_title(source, vts, number):
+    """
+    目次(IFO)が使えない タイトルセットを、「VOB をそのままつないだ1本」として扱う。
+    チャプター・音声の言語・字幕の色は分からない。長さは、最初と最後の時計の差から見つもる(分からなければ 0)
+    """
+    parts = source.vob_parts(vts)
+    sectors = sum(size for _path, _start, size in parts) // SECTOR
+    if sectors <= 0:
+        raise DvdError(f"VTS_{vts:02d}_1.VOB がありません(映像のファイルが、コピーできていないようです)")
+    first = _scr_seconds(b"".join(read_ranges(parts, [(0, 0)])))
+    last = _scr_seconds(b"".join(read_ranges(parts, [(sectors - 1, sectors - 1)])))
+    duration = last - first if first is not None and last is not None and 0 < last - first < 12 * 3600 else 0.0
+    return {"number": number, "vts": vts, "parts": parts, "angles": 1, "duration": duration, "chapters": [0.0],
+            "ranges": [(0, sectors - 1)], "audio": [], "subs": [], "palette": "", "aspect": "", "standard": "", "raw": True,
+            "note": "目次(IFO)が使えないので、VOB をそのままつなぎます(チャプター・言語の名前・字幕は付きません)"}
 
 
 def open_source(path):
@@ -305,12 +377,22 @@ def read_titles(source):
               "audio": [{"id", "language", "codec", "channels"}…], "subs": [{"id", "language"}…], "palette": "色,色…",
               "aspect": "16:9" / "4:3", "standard": "NTSC" / "PAL", "angles": 数, "note": 文}…]
     """
-    vmg = source.read("VIDEO_TS.IFO")
-    if vmg[:12] != b"DVDVIDEO-VMG":
-        raise DvdError("VIDEO_TS.IFO の中身が、DVD-Video のものではありません")
+    try:
+        vmg = read_ifo(source, "VIDEO_TS.IFO", b"DVDVIDEO-VMG")
+    except DvdError:
+        # ディスクぜんたいの目次が使えない: 映像のファイルがある タイトルセットを、1本ずつ並べる
+        found = []
+        for number, vts in enumerate(vts_numbers(source.files), 1):
+            try:
+                found.append(_read_whole_set(source, vts, number))
+            except DvdError as e:
+                found.append({"number": number, "vts": vts, "duration": 0.0, "error": str(e)})
+        if not found:
+            raise
+        return found
     table = struct.unpack_from(">I", vmg, 0xC4)[0] * SECTOR
     count = struct.unpack_from(">H", vmg, table)[0]
-    sets, titles = {}, []
+    sets, titles, raw_done = {}, [], set()
     for number in range(1, count + 1):
         entry = vmg[table + 8 + (number - 1) * 12: table + 8 + number * 12]
         if len(entry) < 12:
@@ -322,13 +404,35 @@ def read_titles(source):
             ifo, parts = sets[vts]
             title = _read_title(ifo, ttn)
         except (DvdError, struct.error, IndexError) as e:
-            titles.append({"number": number, "vts": vts, "duration": 0.0, "error": str(e) or "目次を読めませんでした"})
+            # 目次は使えないが、映像のファイルはある → VOB をそのままつないだ1本として出す(タイトルセットごとに1回)
+            if vts in raw_done:
+                continue
+            try:
+                titles.append(raw_title(source, vts, number))
+                raw_done.add(vts)
+            except DvdError as e2:
+                titles.append({"number": number, "vts": vts, "duration": 0.0, "error": str(e2) or str(e) or "目次を読めませんでした"})
+                raw_done.add(vts)
             continue
         title.update({"number": number, "vts": vts, "parts": parts, "angles": angles})
         if angles > 1:
             title["note"] = f"マルチアングル({angles})。1つめだけを取り出します"
         titles.append(title)
     return titles
+
+
+def _read_whole_set(source, vts, number):
+    """ディスクぜんたいの目次が無いとき: タイトルセットの目次が使えれば、その1つめのタイトル。だめなら VOB をそのまま"""
+    try:
+        ifo, parts = source.title_set(vts, 0)
+        title = _read_title(ifo, 1)
+        title.update({"number": number, "vts": vts, "parts": parts, "angles": 1})
+        whole = sum(size for _p, _s, size in parts) // SECTOR
+        if sum(last - first + 1 for first, last in title["ranges"]) < whole * 0.9:
+            return raw_title(source, vts, number)        # 1つめのタイトルが、中身の一部だけ → ぜんぶをつなぐほうにする
+        return title
+    except (DvdError, struct.error, IndexError):
+        return raw_title(source, vts, number)
 
 
 def _read_title(ifo, ttn):
@@ -507,7 +611,7 @@ def chapter_text(chapters, duration):
 
 def ivtc_usable(title):
     """「24コマに戻す」が使えるか(NTSC だけ。PAL は、もともと 25コマで、戻すものが無い)"""
-    return title.get("standard") == "NTSC"
+    return title.get("standard") != "PAL"
 
 
 def safe_name(name):
@@ -541,13 +645,14 @@ def check_output(folder, title, mode):
 
 
 def video_args(mode, title, encoder_args):
+    aspect = ["-aspect", title["aspect"]] if title.get("aspect") else []     # 目次が無いときは、映像に書いてある形のまま
     if mode == MODE_COPY:
-        return ["-c:v", "copy", "-aspect", title["aspect"]]
+        return ["-c:v", "copy"] + aspect
     if mode == MODE_IVTC and ivtc_usable(title):
         chain = "fieldmatch,bwdif=mode=send_frame:deint=interlaced,decimate"
     else:
         chain = "bwdif=mode=send_frame:deint=interlaced"
-    return ["-vf", chain, "-aspect", title["aspect"]] + list(encoder_args) + ["-pix_fmt", "yuv420p"]
+    return ["-vf", chain] + aspect + list(encoder_args) + ["-pix_fmt", "yuv420p"]
 
 
 def unique_path(path):
@@ -849,8 +954,10 @@ def _make_window_class(tk, ttk, messagebox, filedialog):
             else:
                 audio, subs = stream_summary(title)
                 tag = title.get("tag") or ("" if title.get("checked") else "off")
-                values = (CHECK_ON if title.get("checked") else CHECK_OFF, time_text(title["duration"]), len(title["chapters"]),
-                          f"{title['aspect']} {title['standard']}", audio, subs, title.get("state") or title.get("note", ""))
+                values = (CHECK_ON if title.get("checked") else CHECK_OFF,
+                          time_text(title["duration"]) if title["duration"] > 0 else "不明", len(title["chapters"]),
+                          f"{title['aspect']} {title['standard']}".strip() or "(目次なし)",
+                          "(目次なし)" if title.get("raw") else audio, "(目次なし)" if title.get("raw") else subs, title.get("state") or title.get("note", ""))
                 tags = (tag,) if tag else ()
             if self.tree.exists(iid):
                 self.tree.item(iid, values=values, tags=tags)
@@ -935,7 +1042,7 @@ def _make_window_class(tk, ttk, messagebox, filedialog):
                 path = self.sources[n]["path"]
                 try:
                     source = open_source(path)
-                    titles = [t for t in read_titles(source) if t.get("error") or t["duration"] >= TITLE_MIN_SEC]
+                    titles = [t for t in read_titles(source) if t.get("error") or t.get("raw") or t["duration"] >= TITLE_MIN_SEC]
                     good = [t for t in titles if not t.get("error")]
                     for title in good:
                         if looks_scrambled(title):
