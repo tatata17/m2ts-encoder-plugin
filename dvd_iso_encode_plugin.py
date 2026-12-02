@@ -8,7 +8,7 @@ mkv / mp4 にします。ISO は、マウントも展開もせずに、そのま
 流れ:
   1. ISO(または VIDEO_TS フォルダ)を足す … 中のタイトルが、長さ・チャプター数・音声・字幕つきで一覧に出ます。
      いちばん長いタイトル(ふつうは本編)に、最初からチェックが入ります。
-  2. エンコードするタイトルにチェックを入れ、映像の処理を選ぶ
+  2. 取り出すタイトルにチェックを入れ、映像の処理を選ぶ
        ・エンコードする(しま消し)        … インターレースのしま模様を消して、本体で選んでいるエンコーダーでエンコード
        ・エンコードする(24コマに戻す)   … アニメ・映画向け。逆テレシネで、もとの 24 コマに戻してからエンコード
                                            (NTSC の DVD だけ。PAL のときは、しま消しに切りかえて、そのことを出します)
@@ -53,7 +53,7 @@ import tempfile
 import threading
 
 PLUGIN_API_VERSION = 1
-PLUGIN_VERSION = "2026.12.02.3"
+PLUGIN_VERSION = "2026.12.02.4"
 
 MENU_LABEL = "DVD の ISO をエンコードする..."
 LOG_PREFIX = "[DVD] "
@@ -809,7 +809,7 @@ WINDOW_TITLE = "DVD の ISO をエンコードする"
 INTRO = ("DVD の ISO(または VIDEO_TS フォルダ)から、タイトルを選んで mkv / mp4 にします。ISO は、そのまま読みます(マウントも展開も要りません。元のファイルは変更しません)。\n"
          "いちばん長いタイトルに、最初からチェックが入ります。チェックは、行をダブルクリック(またはスペースキー)で切りかえられます。")
 WRAP = 1040
-CHECK_ON, CHECK_OFF = "✔ する", "—"
+CHECK_ON, CHECK_OFF = "✔", "—"
 
 
 def _make_window_class(tk, ttk, messagebox, filedialog):
@@ -865,7 +865,7 @@ def _make_window_class(tk, ttk, messagebox, filedialog):
 
             mid = ttk.Frame(self, padding=(10, 6))
             mid.pack(fill=tk.BOTH, expand=True)
-            columns = (("check", "エンコード", 80), ("length", "長さ", 70), ("chapters", "チャプター", 70), ("video", "映像", 90),
+            columns = (("check", "取り出す", 70), ("length", "長さ", 70), ("chapters", "チャプター", 70), ("video", "映像", 90),
                        ("audio", "音声", 230), ("subs", "字幕", 100), ("state", "状態", 260))
             self.tree = ttk.Treeview(mid, columns=[c[0] for c in columns], show="tree headings", selectmode="extended")
             self.tree.heading("#0", text="ISO / タイトル")
@@ -1050,7 +1050,7 @@ def _make_window_class(tk, ttk, messagebox, filedialog):
                     good = [t for t in titles if not t.get("error")]
                     if good:
                         max(good, key=lambda t: t["duration"])["checked"] = True
-                    state = f"タイトル {len(good)} 本" if good else "エンコードできるタイトルがありません"
+                    state = f"タイトル {len(good)} 本" if good else "取り出せるタイトルがありません"
                     update = {"name": source.name, "titles": titles, "state": state, "failed": not good}
                 except DvdError as e:
                     update = {"state": "読めませんでした: " + str(e), "failed": True}
@@ -1058,7 +1058,7 @@ def _make_window_class(tk, ttk, messagebox, filedialog):
                     update = {"state": f"読めませんでした: {type(e).__name__}: {e}", "failed": True}
                 self.host.log(LOG_PREFIX + f"{path}: {update['state']}")
                 self._queue.put(("source", n, update))
-            self._queue.put(("status", "エンコードするタイトルにチェックを入れて、「開始」を押してください"))
+            self._queue.put(("status", "取り出すタイトルにチェックを入れて、「開始」を押してください"))
 
         def _clear(self):
             if self._busy():
