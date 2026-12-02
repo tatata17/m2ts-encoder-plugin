@@ -31,7 +31,7 @@ import sys
 import threading
 
 PLUGIN_API_VERSION = 1
-PLUGIN_VERSION = "2026.12.02.1"
+PLUGIN_VERSION = "2026.12.02.2"
 
 MENU_LABEL = "録画の傷を調べる..."
 WINDOW_TITLE = "録画の傷を調べる(ts / m2ts)"
@@ -360,6 +360,51 @@ def expand_paths(paths, extensions, skip_marks=()):
     return unique, ignored
 
 
+def enable_range_keys(tree):
+    """
+    一覧で、Shift+↑↓ で範囲を広げて選べるようにする(Tk の一覧は、Shift+クリックにしか対応していないため)。
+    Ctrl+A で、ぜんぶ選ぶ。
+    """
+    state = {"anchor": None}
+
+    def rows(parent=""):
+        result = []
+        for item in tree.get_children(parent):
+            result.append(item)
+            if tree.item(item, "open"):
+                result.extend(rows(item))
+        return result
+
+    def extend(step):
+        order = rows()
+        current = tree.focus() or (tree.selection() or order[:1] or [""])[0]
+        if not order or current not in order:
+            return "break"
+        if state["anchor"] not in order or state["anchor"] not in tree.selection():
+            state["anchor"] = current
+        target = order[max(0, min(len(order) - 1, order.index(current) + step))]
+        low, high = sorted((order.index(state["anchor"]), order.index(target)))
+        tree.selection_set(order[low:high + 1])
+        tree.focus(target)
+        tree.see(target)
+        return "break"
+
+    def forget(_event=None):
+        state["anchor"] = None
+
+    def select_all(_event=None):
+        tree.selection_set(rows())
+        return "break"
+
+    tree.bind("<Shift-Down>", lambda e: extend(1))
+    tree.bind("<Shift-Up>", lambda e: extend(-1))
+    tree.bind("<Button-1>", forget, add="+")
+    tree.bind("<Down>", forget, add="+")
+    tree.bind("<Up>", forget, add="+")
+    tree.bind("<Control-a>", select_all)
+    tree.bind("<Control-A>", select_all)
+
+
 def _make_window_class(tk, ttk, messagebox, filedialog):
     class ToolWindow(tk.Toplevel):
         """
@@ -399,6 +444,7 @@ def _make_window_class(tk, ttk, messagebox, filedialog):
                 self.tree.column(key, width=width, anchor="w")
             scroll = ttk.Scrollbar(mid, orient="vertical", command=self.tree.yview)
             self.tree.configure(yscrollcommand=scroll.set)
+            enable_range_keys(self.tree)
             self.tree.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
             scroll.pack(side=tk.LEFT, fill=tk.Y)
             self.tree.tag_configure("ok", background="#c6efce", foreground="#006100")

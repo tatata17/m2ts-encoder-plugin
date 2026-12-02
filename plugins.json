@@ -3,44 +3,44 @@
     {
       "file": "plex_format_plugin.py",
       "title": "PLEX用に整形する",
-      "version": "2026.12.02.1",
-      "sha256": "9e88d3b5a1736a742615714f57c60a70d6fcab211861c938c61aebc04733bb7f",
-      "notes": "画面の更新: ボタンの更新で失敗しても、画面が固まらないようにしました"
+      "version": "2026.12.02.2",
+      "sha256": "da1b929814e62697cbc88e433323d2ee86cc0c03b9e0de92eebea018802d1d96",
+      "notes": "一覧で、Shift+↑↓ で範囲を選べるようにしました(Ctrl+A で全部)"
     },
     {
       "file": "mono_bilingual_fix_plugin.py",
       "title": "モノラル二か国語に直す",
-      "version": "2026.12.02.1",
-      "sha256": "1afba1413b5ce4366d743089a5b3467c34de0c5763d86271e33a824a5e23cc6b",
-      "notes": "画面の更新: ボタンの更新で失敗しても、画面が固まらないようにしました"
+      "version": "2026.12.02.2",
+      "sha256": "777766f222f5a764e40c754ae2f2b0f119308919bb4de5f50f0b25960f597cc1",
+      "notes": "一覧で、Shift+↑↓ で範囲を選べるようにしました(Ctrl+A で全部)"
     },
     {
       "file": "comb_fix.py",
       "title": "縞(コーミング)を直す",
-      "version": "2026.12.01.1",
-      "sha256": "73f14c6df94fdd41ffd4a43f57c9def1fa915c555c4935909f86c11b9e84bbd5",
-      "notes": "音声がそのままでは入らないときに、AAC に変換してやりなおすようにしました"
+      "version": "2026.12.02.1",
+      "sha256": "9f93d721d156f040d70b3a5ddfd847b0032921aee314cadad48e2d1569c03ac8",
+      "notes": "一覧で、Shift+↑↓ で範囲を選べるようにしました(Ctrl+A で全部)"
     },
     {
       "file": "audio_balance_fix_plugin.py",
       "title": "左右の音量差を直す",
-      "version": "2026.12.02.1",
-      "sha256": "267e3ec96aaf669f3249b603ed8ce26a36911da8931299f354ff630809262465",
-      "notes": "画面の更新: ボタンの更新で失敗しても、画面が固まらないようにしました"
+      "version": "2026.12.02.2",
+      "sha256": "a9e4cb2b2369fdb5d46c5bfe88da8b97accb895188cfd8ec61462824e98f0edc",
+      "notes": "一覧で、Shift+↑↓ で範囲を選べるようにしました(Ctrl+A で全部)"
     },
     {
       "file": "interleave_fix_plugin.py",
       "title": "音声の並びを直す",
-      "version": "2026.12.02.1",
-      "sha256": "595b69447196bd199ac8e692600810a7a2ac67fb22c7c93a9c81ce7464b127cb",
-      "notes": "画面の更新: ボタンの更新で失敗しても、画面が固まらないようにしました"
+      "version": "2026.12.02.2",
+      "sha256": "9cc3505036d63845e374965aca38f2abf0ca81316d61b94cab41171ea349b55c",
+      "notes": "一覧で、Shift+↑↓ で範囲を選べるようにしました(Ctrl+A で全部)"
     },
     {
       "file": "ts_drop_check_plugin.py",
       "title": "録画の傷を調べる",
-      "version": "2026.12.02.1",
-      "sha256": "4164011c80027f5affbf664d41a9b9fa03f8529b21a68af7b541e72af8deb241",
-      "notes": "画面の更新: ボタンの更新で失敗しても、画面が固まらないようにしました"
+      "version": "2026.12.02.2",
+      "sha256": "2df32b8e458c4ddda755fa05c2c594d1f98bcb77171dd360dc53d0963cea3db2",
+      "notes": "一覧で、Shift+↑↓ で範囲を選べるようにしました(Ctrl+A で全部)"
     },
     {
       "file": "cm_collector_plugin.py",
