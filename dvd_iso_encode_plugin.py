@@ -53,7 +53,7 @@ import tempfile
 import threading
 
 PLUGIN_API_VERSION = 1
-PLUGIN_VERSION = "2026.12.02.5"
+PLUGIN_VERSION = "2026.12.02.6"
 
 MENU_LABEL = "DVD の ISO をエンコードする..."
 LOG_PREFIX = "[DVD] "
@@ -702,7 +702,9 @@ def encode_title(ffmpeg, ffprobe, title, dst, mode, encoder_args, to_aac=False, 
                "-probesize", str(size), "-analyzeduration", "600M", "-fflags", "+genpts"]
         if subs:
             cmd += ["-palette", title["palette"]]         # 字幕の色(DVD の目次に書いてある16色)
-        cmd += ["-f", "mpeg", "-i", "pipe:0", "-f", "ffmetadata", "-i", chapter_file,
+        # -thread_queue_size: 入力が2つ(映像と、チャプターの一覧)あると、ffmpeg は入力ごとに読む係を立てて、少しずつ受けわたす。
+        # その受けわたしの枠が小さいままだと、無変換でも、何十倍も時間がかかる(測ったら、490MB で 31秒 → 1秒)
+        cmd += ["-thread_queue_size", "4096", "-f", "mpeg", "-i", "pipe:0", "-f", "ffmetadata", "-i", chapter_file,
                 "-map", f"0:{video['index']}"]
         for stream, _info in audio + subs:
             cmd += ["-map", f"0:{stream['index']}"]
