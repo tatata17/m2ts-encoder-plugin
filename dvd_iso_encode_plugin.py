@@ -7,7 +7,7 @@ mkv / mp4 にします。ISO は、マウントも展開もせずに、そのま
 
 流れ:
   1. ISO(または VIDEO_TS フォルダ)を足す … 中のタイトルが、長さ・チャプター数・音声・字幕つきで一覧に出ます。
-     いちばん長いタイトル(ふつうは本編)に、最初からチェックが入ります。
+     最初から、ぜんぶのタイトルにチェックが入ります(ほかのタイトルと同じ中身のものは、外しておきます)。
   2. 取り出すタイトルにチェックを入れ、映像の処理を選ぶ
        ・エンコードする(しま消し)        … インターレースのしま模様を消して、本体で選んでいるエンコーダーでエンコード
        ・エンコードする(24コマに戻す)   … アニメ・映画向け。逆テレシネで、もとの 24 コマに戻してからエンコード
@@ -63,7 +63,7 @@ import threading
 import time
 
 PLUGIN_API_VERSION = 1
-PLUGIN_VERSION = "2026.12.03.5"
+PLUGIN_VERSION = "2026.12.03.6"
 
 MENU_LABEL = "DVD の ISO をエンコードする..."
 LOG_PREFIX = "[DVD] "
@@ -1020,7 +1020,7 @@ def stream_summary(title):
 # ----------------------------------------------------------------------
 WINDOW_TITLE = "DVD の ISO をエンコードする"
 INTRO = ("DVD の ISO(または VIDEO_TS フォルダ)から、タイトルを選んで mkv / mp4 にします。ISO は、そのまま読みます(マウントも展開も要りません。元のファイルは変更しません)。\n"
-         "いちばん長いタイトルに、最初からチェックが入ります。チェックは、行をダブルクリック(またはスペースキー)で切りかえられます。")
+         "最初から、ぜんぶのタイトルにチェックが入ります(ほかと同じ中身のものは除く)。要らないものは、行をダブルクリック(またはスペースキー)で外してください。")
 WRAP = 1040
 CHECK_ON, CHECK_OFF = "✔", "—"
 
@@ -1356,8 +1356,8 @@ def _make_window_class(tk, ttk, messagebox, filedialog, simpledialog):
                         notes = [n for n in (overlap_note(title), missing_note(title), title.get("note", "")) if n]
                         if notes:
                             title["note"] = " / ".join(notes)
-                    if good:
-                        max(good, key=lambda t: t["duration"])["checked"] = True
+                    for title in good:                   # 最初から、ぜんぶにチェック(同じ中身が2回のっているものだけ、外しておく)
+                        title["checked"] = "same_as" not in title
                     state = f"タイトル {len(good)} 本" if good else "取り出せるタイトルがありません"
                     update = {"name": source.name, "titles": titles, "state": state, "failed": not good}
                 except DvdError as e:
