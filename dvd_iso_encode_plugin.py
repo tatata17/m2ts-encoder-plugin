@@ -15,7 +15,10 @@ mkv / mp4 にします。ISO は、マウントも展開もせずに、そのま
        ・無変換で mkv に入れる           … エンコードせず、映像と音声をそのまま mkv に移す(劣化なし・速い・大きいまま)。
                                            例外が2つ: LPCM の音声は、mkv に入れられる形(FLAC。劣化なし)に入れかえます。
                                            字幕は、DVD の色を付けるために、同じ形式のまま入れなおします
-  3. 開始 … タイトルごとに1つのファイルにします(名前は「ISO の名前」。いくつも選んだときは「ISO の名前_T01」…)
+  3. 開始 … タイトルごとに1つのファイルにします。
+            名前: ISO のときは「ISO の名前」(いくつも選んだときは「ISO の名前_T01」…)。
+                  VIDEO_TS フォルダのときは、元の VOB の名前から(VTS_06_1。3本をつないだなら VTS_01_1-3)。
+                  「出力名を決める...」で、好きな名前にもできます
 
 残すもの: 音声は全トラック(日本語・英語などの言語の名前つき)、チャプター、字幕(画像の字幕。mkv のときだけ。色は DVD の指定どおり)。
 縦横比は、DVD の指定(16:9 / 4:3)を、そのまま付けます(映像は引きのばさず、再生するときに正しい形になります)。
@@ -58,7 +61,7 @@ import threading
 import time
 
 PLUGIN_API_VERSION = 1
-PLUGIN_VERSION = "2026.12.03.2"
+PLUGIN_VERSION = "2026.12.03.3"
 
 MENU_LABEL = "DVD の ISO をエンコードする..."
 LOG_PREFIX = "[DVD] "
@@ -82,6 +85,10 @@ AUDIO_CODECS = {0: "AC3", 2: "MPEG", 3: "MPEG", 4: "LPCM", 6: "DTS"}
 
 class DvdError(Exception):
     """処理できなかったときの理由(そのまま画面に出す文)"""
+
+
+class DvdShort(DvdError):
+    """映像のファイル(VOB)が足りず、途中までしか読めなかった(読めた分は、使える)"""
 
 
 def find_tool(app_module, name):
@@ -343,6 +350,10 @@ def read_ranges(parts, ranges, should_stop=lambda: False, chunk=4 * 1024 * 1024)
                     left -= len(data)
                     yield data
                 position = 0
+            if left > 0:                                 # VOB が足りない(コピーできていないファイルがある)
+                have = sum(size for _path, _start, size in parts)
+                raise DvdShort(f"映像のファイル(VOB)が足りません。あるのは {have // 1048576:,} MB ぶんで、"
+                               f"このタイトルは {(last + 1) * SECTOR // 1048576:,} MB の所まで使います")
     finally:
         for f in handles.values():
             f.close()
@@ -598,7 +609,10 @@ def looks_scrambled(title, samples=24):
     for first, last in title["ranges"]:
         for sector in range(first, last + 1):
             if seen in wanted:
-                block = b"".join(read_ranges(title["parts"], [(sector, sector)]))
+                try:
+                    block = b"".join(read_ranges(title["parts"], [(sector, sector)]))
+                except DvdError:
+                    return False                         # VOB が足りない所。暗号化の判定は、読めた所までで
                 if len(block) >= 24 and block[:4] == b"\x00\x00\x01\xba" and block[14:17] == b"\x00\x00\x01" \
                         and (block[17] == 0xBD or 0xC0 <= block[17] <= 0xEF) and (block[20] >> 4) & 3:
                     return True
@@ -606,6 +620,25 @@ def looks_scrambled(title, samples=24):
             if seen > max(wanted):
                 return False
     return False
+
+
+def available(chunks):
+    """VOB が足りないときも、読める所までを返す(足りない所で、だまって終わる)"""
+    try:
+        yield from chunks
+    except DvdShort:
+        return
+
+
+def missing_note(title):
+    """VOB が足りないタイトルなら、どこまで取り出せるかの文。足りていれば空"""
+    have = sum(size for _path, _start, size in title["parts"])
+    need_end = max((last + 1) * SECTOR for _first, last in title["ranges"]) if title["ranges"] else 0
+    if need_end <= have:
+        return ""
+    total = title_bytes(title)
+    got = sum(max(0, min(have, (last + 1) * SECTOR) - first * SECTOR) for first, last in title["ranges"])
+    return f"映像のファイル(VOB)が足りません。全体の {got * 100 // max(1, total)}% まで取り出せます"
 
 
 def probe_size(title, should_stop=lambda: False):
@@ -616,7 +649,7 @@ def probe_size(title, should_stop=lambda: False):
     wanted = {s["id"] for s in title["subs"]}
     found, position, need = set(), 0, 0
     if wanted:
-        for data in read_ranges(title["parts"], title["ranges"], should_stop):
+        for data in available(read_ranges(title["parts"], title["ranges"], should_stop)):
             for offset in range(0, len(data) - 23, SECTOR):
                 if data[offset + 17] == 0xBD and data[offset + 14:offset + 17] == b"\x00\x00\x01":
                     at = offset + 23 + data[offset + 22]
@@ -644,7 +677,7 @@ def probe_streams(ffprobe, title, size, should_stop=lambda: False):
                 sent += len(data)
                 if sent >= size + 4 * 1024 * 1024:
                     break
-        except (OSError, ValueError):
+        except (OSError, ValueError, DvdError):
             pass
         finally:
             try:
@@ -819,6 +852,8 @@ def encode_title(ffmpeg, ffprobe, title, dst, mode, encoder_args, to_aac=False, 
                     proc.stdin.write(data)
                     state["fed"] += len(data)
                     state["active"] = time.monotonic()    # ffmpeg が受けとった = 進んでいる
+            except DvdShort as e:
+                state["short"] = str(e)                   # VOB が足りない: 読めた所までで、ファイルにする
             except DvdError as e:
                 feed_error.append(str(e))                 # ISO・VOB を読めなかった(あとで、理由として出す)
             except (OSError, ValueError):
@@ -886,6 +921,9 @@ def encode_title(ffmpeg, ffprobe, title, dst, mode, encoder_args, to_aac=False, 
                            f"{total // 1048576:,} MB、{time_text(state['out'])} の所)" + (": " + " / ".join(tail) if tail else ""))
         if feed_error:
             raise DvdError(feed_error[0])
+        title["short"] = state.get("short", "")
+        if title["short"]:
+            log("途中までしか取り出せませんでした: " + title["short"])
         if state.get("joins"):
             log(f"時刻が途中で 0 に戻る所が {state['joins']} か所あったので、1本につないでから渡しました")
         if proc.returncode != 0 or not os.path.isfile(tmp) or os.path.getsize(tmp) == 0:
@@ -915,6 +953,23 @@ def encoder_args_for(app, app_module, qp):
     except Exception:  # noqa: BLE001
         pass
     return ["-c:v", "libx264", "-preset", "medium", "-crf", str(max(0, qp - 2))], "x264"
+
+
+def output_name(source, title, selected):
+    """
+    出力するファイルの名前(拡張子なし)。selected = 同じ ISO・フォルダで、いっしょに取り出すタイトルの一覧
+      ・「出力名を決める」で決めたとき、または ISO のとき: その名前(いくつも取り出すときは _T01、_T02…)
+      ・VIDEO_TS フォルダのとき: 元の VOB の名前から。VTS_06_1 / 3本をつないだなら VTS_01_1-3
+        (同じ VOB の組から、いくつも取り出すときは、さらに _T01…)
+    """
+    if source.get("named") or os.path.isfile(source["path"]):
+        name = source["name"] + (f"_T{title['number']:02d}" if len(selected) > 1 else "")
+    else:
+        count = len(title["parts"])
+        name = f"VTS_{title['vts']:02d}_1" + (f"-{count}" if count > 1 else "")
+        if sum(1 for other in selected if other["vts"] == title["vts"]) > 1:
+            name += f"_T{title['number']:02d}"
+    return safe_name(name)
 
 
 def stream_summary(title):
@@ -1047,6 +1102,7 @@ def _make_window_class(tk, ttk, messagebox, filedialog, simpledialog):
             self.tree.tag_configure("ok", background="#c6efce", foreground="#006100")
             self.tree.tag_configure("ng", background="#ffc7ce", foreground="#9c0006")
             self.tree.tag_configure("off", foreground="#888888")
+            self.tree.tag_configure("warn", background="#ffeb9c", foreground="#7f6000")
             self.tree.bind("<Double-Button-1>", lambda e: self._toggle())
             self.tree.bind("<space>", lambda e: (self._toggle(), "break")[1])
             enable_range_keys(self.tree)
@@ -1136,7 +1192,11 @@ def _make_window_class(tk, ttk, messagebox, filedialog, simpledialog):
 
         def _source_state(self, source):
             text = source.get("state", "")
-            return text + (f" / 出力名: {source['name']}" if source.get("name") and source.get("titles") else "")
+            if not source.get("titles"):
+                return text
+            if source.get("named") or os.path.isfile(source["path"]):
+                return text + f" / 出力名: {source['name']}"
+            return text + " / 出力名: VOB の名前から(VTS_01_1-3 のように)"
 
         def _rename(self):
             """選んでいる ISO・フォルダ(または、その中のタイトル)の、出力するファイルの名前を決める"""
@@ -1245,6 +1305,10 @@ def _make_window_class(tk, ttk, messagebox, filedialog, simpledialog):
                         if looks_scrambled(title):
                             title["error"] = "コピーガードがかかっています(暗号化されているので、読めません)"
                     good = [t for t in titles if not t.get("error")]
+                    for title in good:
+                        note = missing_note(title)
+                        if note:
+                            title["note"] = note
                     if good:
                         max(good, key=lambda t: t["duration"])["checked"] = True
                     state = f"タイトル {len(good)} 本" if good else "取り出せるタイトルがありません"
@@ -1322,8 +1386,7 @@ def _make_window_class(tk, ttk, messagebox, filedialog, simpledialog):
                 if self._stop:
                     break
                 source, title = self.sources[n], self.sources[n]["titles"][k]
-                name = source["name"] + (f"_T{title['number']:02d}" if per_source[n] > 1 else "")
-                name = safe_name(name)
+                name = output_name(source, title, [self.sources[n]["titles"][j] for m, j in todo if m == n])
                 folder = out or (os.path.dirname(os.path.abspath(source["path"])) if os.path.isfile(source["path"])
                                  else os.path.dirname(os.path.abspath(source["path"].rstrip("\\/"))))
                 dst = os.path.join(folder, name + "." + container)
@@ -1343,6 +1406,9 @@ def _make_window_class(tk, ttk, messagebox, filedialog, simpledialog):
                     update = {"state": "できました: " + os.path.basename(final)
                               + ("(PAL なので、しま消しでエンコードしました)" if mode == MODE_IVTC and not ivtc_usable(title) else ""),
                               "tag": "ok", "done": True}
+                    if title.get("short"):               # VOB が足りず、途中まで
+                        update = {"state": "途中までできました: " + os.path.basename(final) + "(" + title["short"] + ")",
+                                  "tag": "warn", "done": True}
                     done += 1
                 except DvdError as e:
                     if self._stop:                       # 中止は、失敗に数えない
