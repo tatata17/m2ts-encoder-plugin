@@ -51,9 +51,10 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 
 PLUGIN_API_VERSION = 1
-PLUGIN_VERSION = "2026.12.02.6"
+PLUGIN_VERSION = "2026.12.02.7"
 
 MENU_LABEL = "DVD の ISO をエンコードする..."
 LOG_PREFIX = "[DVD] "
@@ -65,6 +66,7 @@ MODE_DEINT, MODE_IVTC, MODE_COPY = "deint", "ivtc", "copy"
 MODE_LABELS = ((MODE_DEINT, "エンコードする(しま消し)"), (MODE_IVTC, "エンコードする(24コマに戻す。アニメ・映画向け)"),
                (MODE_COPY, "無変換で mkv に入れる(映像・音声はそのまま。大きいまま)"))
 DEFAULT_QP = 22                      # DVD は絵が小さいので、放送の録画より少し細かめ
+STALL_SECONDS = 180                  # ffmpeg が、この秒数 まったく進まなければ、止まったとみなして打ちきる
 TITLE_MIN_SEC = 5.0                  # これより短いタイトル(ロゴ・注意書きなど)は、一覧に出さない
 PROBE_MIN, PROBE_MAX = 24 * 1024 * 1024, 600 * 1024 * 1024    # ffmpeg に、最初に調べさせる量(字幕が出てくる所まで)
 LANGUAGES = {"ja": "jpn", "en": "eng", "fr": "fra", "de": "deu", "es": "spa", "it": "ita", "zh": "zho", "ko": "kor",
@@ -667,7 +669,8 @@ def unique_path(path):
 
 
 def encode_title(ffmpeg, ffprobe, title, dst, mode, encoder_args, to_aac=False, display_name="",
-                 progress=lambda f: None, log=lambda s: None, should_stop=lambda: False, on_process=lambda p: None):
+                 progress=lambda f: None, log=lambda s: None, should_stop=lambda: False, on_process=lambda p: None,
+                 status=lambda s: None):
     """
     タイトル1つを dst(.mkv / .mp4)にする。できたファイルの場所を返す。できなければ DvdError。
     作りかけは「名前.part」に書き、最後まで行ったときだけ、本当の名前にする。
@@ -698,7 +701,7 @@ def encode_title(ffmpeg, ffprobe, title, dst, mode, encoder_args, to_aac=False, 
         os.close(part_handle)
         with os.fdopen(handle, "w", encoding="utf-8", newline="\n") as f:
             f.write(chapter_text(title["chapters"] if len(title["chapters"]) > 1 else [], title["duration"]))
-        cmd = [ffmpeg, "-hide_banner", "-nostdin", "-y", "-nostats", "-progress", "pipe:1",
+        cmd = [ffmpeg, "-hide_banner", "-loglevel", "warning", "-nostdin", "-y", "-nostats", "-progress", "pipe:1",
                "-probesize", str(size), "-analyzeduration", "600M", "-fflags", "+genpts"]
         if subs:
             cmd += ["-palette", title["palette"]]         # 字幕の色(DVD の目次に書いてある16色)
@@ -731,14 +734,18 @@ def encode_title(ffmpeg, ffprobe, title, dst, mode, encoder_args, to_aac=False, 
             cmd += ["-movflags", "+faststart"]
         cmd.append(tmp)
         errors = []
+        total = max(1, title_bytes(title))
+        state = {"fed": 0, "active": time.monotonic(), "out": 0.0, "stalled": False, "shown": 0.0, "logged": 0, "last": ""}
         proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                 creationflags=_NO_WINDOW)
         on_process(proc)
 
         def feed():
             try:
-                for data in read_ranges(title["parts"], title["ranges"], should_stop):
+                for data in read_ranges(title["parts"], title["ranges"], should_stop, chunk=1024 * 1024):
                     proc.stdin.write(data)
+                    state["fed"] += len(data)
+                    state["active"] = time.monotonic()    # ffmpeg が受けとった = 進んでいる
             except DvdError as e:
                 feed_error.append(str(e))                 # ISO・VOB を読めなかった(あとで、理由として出す)
             except (OSError, ValueError):
@@ -748,24 +755,62 @@ def encode_title(ffmpeg, ffprobe, title, dst, mode, encoder_args, to_aac=False, 
                     proc.stdin.close()
                 except OSError:
                     pass
+
+        def read_errors():
+            for raw in proc.stderr:
+                line = raw.decode("utf-8", errors="replace").rstrip()
+                errors.append(line)
+                key = re.sub(r"[0-9]+", "#", line)[:60]
+                if line.strip() and state["logged"] < 40 and key != state["last"]:    # 手がかりになるので、出たときにログへ(多すぎない程度に)
+                    state["logged"] += 1
+                    state["last"] = key
+                    log("ffmpeg: " + line[:300])
+
+        def watch():
+            while proc.poll() is None:
+                time.sleep(2)
+                if time.monotonic() - state["active"] > STALL_SECONDS and not should_stop():
+                    state["stalled"] = True
+                    try:
+                        proc.kill()
+                    except OSError:
+                        pass
+                    return
+
+        def report():
+            now = time.monotonic()
+            if now - state["shown"] < 0.5:
+                return
+            state["shown"] = now
+            progress(min(1.0, state["fed"] / total))      # 進みぐあいは、読みこんだ量で出す(時刻の乱れに左右されない)
+            status(f"読みこみ {state['fed'] // 1048576:,} / {total // 1048576:,} MB・できた分 {time_text(state['out'])}")
+
         threading.Thread(target=feed, daemon=True).start()
-        reader = threading.Thread(target=lambda: errors.extend(
-            raw.decode("utf-8", errors="replace").rstrip() for raw in proc.stderr), daemon=True)
+        reader = threading.Thread(target=read_errors, daemon=True)
         reader.start()
+        threading.Thread(target=watch, daemon=True).start()
         for raw in proc.stdout:
             if should_stop():
                 proc.kill()
                 break
             text = raw.decode("ascii", errors="replace").strip()
-            if text.startswith("out_time_ms=") and title["duration"] > 0:
+            if text.startswith("out_time_ms="):
                 try:
-                    progress(min(1.0, int(text.split("=", 1)[1]) / 1_000_000 / title["duration"]))
+                    out = int(text.split("=", 1)[1]) / 1_000_000
                 except ValueError:
-                    pass
+                    continue
+                if out > state["out"]:
+                    state["out"] = out
+                    state["active"] = time.monotonic()
+                report()
         proc.wait()
         reader.join(timeout=10)                           # エラーの文を、最後まで受けとってから見る
         if should_stop():
             raise DvdError("中止しました")
+        if state["stalled"]:
+            tail = [x for x in errors if x.strip()][-2:]
+            raise DvdError(f"ffmpeg が {STALL_SECONDS} 秒間 進まなかったので、止めました(入力の {state['fed'] // 1048576:,} / "
+                           f"{total // 1048576:,} MB、{time_text(state['out'])} の所)" + (": " + " / ".join(tail) if tail else ""))
         if feed_error:
             raise DvdError(feed_error[0])
         if proc.returncode != 0 or not os.path.isfile(tmp) or os.path.getsize(tmp) == 0:
@@ -1179,8 +1224,9 @@ def _make_window_class(tk, ttk, messagebox, filedialog):
                                  else os.path.dirname(os.path.abspath(source["path"].rstrip("\\/"))))
                 dst = os.path.join(folder, name + "." + container)
                 self._queue.put(("title", n, k, {"state": "処理しています...", "tag": ""}))
-                self._queue.put(("status", f"{count} / {len(todo)} 本目: {name}(タイトル {title['number']}・{time_text(title['duration'])})"
-                                           + ("" if mode == MODE_COPY else f" エンコーダー: {encoder_name}")))
+                heading = (f"{count} / {len(todo)} 本目: {name}(タイトル {title['number']}・{time_text(title['duration'])})"
+                           + ("" if mode == MODE_COPY else f" エンコーダー: {encoder_name}"))
+                self._queue.put(("status", heading))
                 self._queue.put(("progress", 0.0))
                 log(f"始めます: {source['path']} タイトル {title['number']} → {dst}")
                 try:
@@ -1188,7 +1234,8 @@ def _make_window_class(tk, ttk, messagebox, filedialog):
                     final = encode_title(ffmpeg, ffprobe, title, dst, mode, args, to_aac=to_aac, display_name=source["name"],
                                          progress=lambda f: self._queue.put(("progress", f)), log=log,
                                          should_stop=lambda: self._stop,
-                                         on_process=lambda proc: setattr(self, "_proc", proc))
+                                         on_process=lambda proc: setattr(self, "_proc", proc),
+                                         status=lambda text, heading=heading: self._queue.put(("status", heading + " … " + text)))
                     update = {"state": "できました: " + os.path.basename(final)
                               + ("(PAL なので、しま消しでエンコードしました)" if mode == MODE_IVTC and not ivtc_usable(title) else ""),
                               "tag": "ok", "done": True}
