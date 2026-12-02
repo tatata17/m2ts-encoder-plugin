@@ -61,7 +61,7 @@ import threading
 import time
 
 PLUGIN_API_VERSION = 1
-PLUGIN_VERSION = "2026.12.03.3"
+PLUGIN_VERSION = "2026.12.03.4"
 
 MENU_LABEL = "DVD の ISO をエンコードする..."
 LOG_PREFIX = "[DVD] "
@@ -931,6 +931,7 @@ def encode_title(ffmpeg, ffprobe, title, dst, mode, encoder_args, to_aac=False, 
             raise DvdError("ffmpeg が失敗しました: " + (" / ".join(tail) or f"終了コード {proc.returncode}"))
         final = unique_path(dst if container != "mkv" or dst.lower().endswith(".mkv") else os.path.splitext(dst)[0] + ".mkv")
         os.replace(tmp, final)
+        progress(1.0)                                     # 最後のひと目盛りまで進める
         return final
     except OSError as e:
         raise DvdError(f"書きこめませんでした: {e}")
@@ -1275,18 +1276,28 @@ def _make_window_class(tk, ttk, messagebox, filedialog, simpledialog):
         def add_paths(self, paths):
             if self._busy():
                 return
-            known = {os.path.normcase(os.path.abspath(s["path"])) for s in self.sources}
+            known = {os.path.normcase(os.path.abspath(s["path"])): n for n, s in enumerate(self.sources)}
             todo = []
             for path in paths:
                 path = os.path.normpath(str(path))
-                if os.path.normcase(os.path.abspath(path)) in known or not os.path.exists(path):
+                if not os.path.exists(path):
                     continue
-                known.add(os.path.normcase(os.path.abspath(path)))
+                key = os.path.normcase(os.path.abspath(path))
+                if key in known:
+                    # もう一覧にある場所を、もう一度選んだ: 中身を読みなおす(ディスクを入れかえた・取り出しなおしたい、など)
+                    n = known[key]
+                    if n not in todo:
+                        self.sources[n].update({"titles": [], "state": "中身を調べなおしています...", "failed": False})
+                        self._refresh_source(n)
+                        todo.append(n)
+                    continue
+                known[key] = len(self.sources)
                 self.sources.append({"path": path, "name": "", "titles": [], "state": "中身を調べています..."})
                 self._refresh_source(len(self.sources) - 1)
                 todo.append(len(self.sources) - 1)
             if not todo:
                 return
+            self.progress.configure(value=0)
             self._stop = False
             self._worker = threading.Thread(target=self._work_load, args=(todo,), daemon=True)
             self._worker.start()
@@ -1481,6 +1492,8 @@ def _make_window_class(tk, ttk, messagebox, filedialog, simpledialog):
                         n, update = rest
                         if n >= len(self.sources):
                             continue                     # 一覧を空にしたあとに届いた、古い知らせ
+                        if self.sources[n].get("named"):
+                            update.pop("name", None)     # 「出力名を決める」で決めた名前は、読みなおしても残す
                         self.sources[n].update(update)
                         self._refresh_source(n)
                     elif kind == "title":
