@@ -15,6 +15,8 @@ mkv / mp4 にします。ISO は、マウントも展開もせずに、そのま
        ・無変換で mkv に入れる           … エンコードせず、映像と音声をそのまま mkv に移す(劣化なし・速い・大きいまま)。
                                            例外が2つ: LPCM の音声は、mkv に入れられる形(FLAC。劣化なし)に入れかえます。
                                            字幕は、DVD の色を付けるために、同じ形式のまま入れなおします
+     DVD の目次には、同じ映像を指すタイトルが、いくつも並んでいることがあります(同じものが2回・「ぜんぶ続けて」と
+     「1話ずつ」の両方、など)。そういうタイトルには「タイトル 1 と同じ中身です」「タイトル 3 の一部です」と出します。
   3. 開始 … タイトルごとに1つのファイルにします。
             名前: ISO のときは「ISO の名前」(いくつも選んだときは「ISO の名前_T01」…)。
                   VIDEO_TS フォルダのときは、元の VOB の名前から(VTS_06_1。3本をつないだなら VTS_01_1-3)。
@@ -61,7 +63,7 @@ import threading
 import time
 
 PLUGIN_API_VERSION = 1
-PLUGIN_VERSION = "2026.12.03.4"
+PLUGIN_VERSION = "2026.12.03.5"
 
 MENU_LABEL = "DVD の ISO をエンコードする..."
 LOG_PREFIX = "[DVD] "
@@ -628,6 +630,39 @@ def available(chunks):
         yield from chunks
     except DvdShort:
         return
+
+
+def mark_overlaps(titles):
+    """
+    中身が重なっているタイトルに、印を付ける。DVD の目次には、同じ映像を指すタイトルが、いくつも並んでいることがある
+    (同じものが2回のっている・「ぜんぶ続けて」と「1話ずつ」の両方がある、など)。
+      title["same_as"] = 番号 … 前に出てきたタイトルと、まったく同じ場所
+      title["inside"]  = 番号 … もっと長いタイトルの一部(その長いタイトルを取り出せば、ふくまれる)
+    """
+    good = [t for t in titles if not t.get("error") and t.get("ranges")]
+
+    def within(a, b):
+        return all(any(first >= low and last <= high for low, high in b["ranges"]) for first, last in a["ranges"])
+    for i, title in enumerate(good):
+        for other in good[:i]:
+            if other["vts"] == title["vts"] and other["ranges"] == title["ranges"] and "same_as" not in other:
+                title["same_as"] = other["number"]
+                break
+    for title in good:
+        if "same_as" in title:
+            continue
+        holders = [o for o in good if o is not title and o["vts"] == title["vts"] and "same_as" not in o
+                   and title_bytes(o) > title_bytes(title) and within(title, o)]
+        if holders:
+            title["inside"] = max(holders, key=title_bytes)["number"]
+
+
+def overlap_note(title):
+    if "same_as" in title:
+        return f"タイトル {title['same_as']} と同じ中身です"
+    if "inside" in title:
+        return f"タイトル {title['inside']} の一部です"
+    return ""
 
 
 def missing_note(title):
@@ -1316,10 +1351,11 @@ def _make_window_class(tk, ttk, messagebox, filedialog, simpledialog):
                         if looks_scrambled(title):
                             title["error"] = "コピーガードがかかっています(暗号化されているので、読めません)"
                     good = [t for t in titles if not t.get("error")]
+                    mark_overlaps(titles)
                     for title in good:
-                        note = missing_note(title)
-                        if note:
-                            title["note"] = note
+                        notes = [n for n in (overlap_note(title), missing_note(title), title.get("note", "")) if n]
+                        if notes:
+                            title["note"] = " / ".join(notes)
                     if good:
                         max(good, key=lambda t: t["duration"])["checked"] = True
                     state = f"タイトル {len(good)} 本" if good else "取り出せるタイトルがありません"
