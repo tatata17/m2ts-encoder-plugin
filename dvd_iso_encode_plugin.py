@@ -58,7 +58,7 @@ import threading
 import time
 
 PLUGIN_API_VERSION = 1
-PLUGIN_VERSION = "2026.12.03.1"
+PLUGIN_VERSION = "2026.12.03.2"
 
 MENU_LABEL = "DVD の ISO をエンコードする..."
 LOG_PREFIX = "[DVD] "
@@ -979,7 +979,7 @@ def enable_range_keys(tree):
     tree.bind("<Control-A>", select_all)
 
 
-def _make_window_class(tk, ttk, messagebox, filedialog):
+def _make_window_class(tk, ttk, messagebox, filedialog, simpledialog):
     class DvdWindow(tk.Toplevel):
         def __init__(self, host, app_module):
             super().__init__(host.app)
@@ -1061,6 +1061,8 @@ def _make_window_class(tk, ttk, messagebox, filedialog):
             self.folder_button.pack(side=tk.LEFT, padx=(6, 0))
             self.toggle_button = ttk.Button(ops, text="選んだ行のチェックを切りかえる", command=self._toggle)
             self.toggle_button.pack(side=tk.LEFT, padx=(6, 0))
+            self.name_button = ttk.Button(ops, text="出力名を決める...", command=self._rename)
+            self.name_button.pack(side=tk.LEFT, padx=(6, 0))
             self.clear_button = ttk.Button(ops, text="一覧を空にする", command=self._clear)
             self.clear_button.pack(side=tk.LEFT, padx=(6, 0))
             ttk.Button(ops, text="閉じる", command=self._close).pack(side=tk.RIGHT)
@@ -1096,7 +1098,7 @@ def _make_window_class(tk, ttk, messagebox, filedialog):
 
         def _update_buttons(self):
             busy = self._busy()
-            for button in (self.iso_button, self.folder_button, self.toggle_button, self.clear_button):
+            for button in (self.iso_button, self.folder_button, self.toggle_button, self.clear_button, self.name_button):
                 button.state(["disabled" if busy else "!disabled"])
             self.start_button.state(["disabled" if busy or not self._checked() else "!disabled"])
             self.stop_button.state(["!disabled" if busy else "disabled"])
@@ -1106,11 +1108,11 @@ def _make_window_class(tk, ttk, messagebox, filedialog):
             iid = f"s{n}"
             if self.tree.exists(iid):
                 self.tree.delete(*self.tree.get_children(iid))
-                self.tree.item(iid, values=("", "", "", "", "", "", source.get("state", "")),
+                self.tree.item(iid, values=("", "", "", "", "", "", self._source_state(source)),
                                tags=(("ng",) if source.get("failed") else ()))
             else:
                 self.tree.insert("", tk.END, iid=iid, text=os.path.basename(source["path"].rstrip("\\/")) or source["path"],
-                                 open=True, values=("", "", "", "", "", "", source.get("state", "")),
+                                 open=True, values=("", "", "", "", "", "", self._source_state(source)),
                                  tags=(("ng",) if source.get("failed") else ()))
             for k, title in enumerate(source["titles"]):
                 self._put_title(n, k, title)
@@ -1131,6 +1133,33 @@ def _make_window_class(tk, ttk, messagebox, filedialog):
                 self.tree.item(iid, values=values, tags=tags)
             else:
                 self.tree.insert(f"s{n}", tk.END, iid=iid, text=f"タイトル {title['number']}", values=values, tags=tags)
+
+        def _source_state(self, source):
+            text = source.get("state", "")
+            return text + (f" / 出力名: {source['name']}" if source.get("name") and source.get("titles") else "")
+
+        def _rename(self):
+            """選んでいる ISO・フォルダ(または、その中のタイトル)の、出力するファイルの名前を決める"""
+            if self._busy():
+                return
+            chosen = self.tree.selection()
+            m = re.match(r"s(\d+)", chosen[0]) if chosen else None
+            if not m and len(self.sources) == 1:
+                m = re.match(r"s(\d+)", "s0")
+            if not m or int(m.group(1)) >= len(self.sources):
+                messagebox.showinfo(WINDOW_TITLE, "先に、一覧で ISO(またはフォルダ)の行を選んでください。", parent=self)
+                return
+            n = int(m.group(1))
+            source = self.sources[n]
+            name = simpledialog.askstring(
+                WINDOW_TITLE, "出力するファイルの名前(拡張子なし)を入れてください。\n"
+                "タイトルをいくつも取り出すときは、うしろに _T01、_T02… が付きます。",
+                initialvalue=source.get("name", ""), parent=self)
+            if name is None:
+                return
+            name = safe_name(name.strip())
+            source["name"], source["named"] = name, True
+            self._refresh_source(n)
 
         def _toggle(self):
             if self._busy():
@@ -1412,13 +1441,13 @@ def _make_window_class(tk, ttk, messagebox, filedialog):
 def register(host):
     """起動時に、本体から1回呼ばれる"""
     import tkinter as tk
-    from tkinter import ttk, messagebox, filedialog
+    from tkinter import ttk, messagebox, filedialog, simpledialog
 
     app_module = sys.modules.get(type(host.app).__module__)
     if app_module is None:                       # 見つからないときは、本体の関数の置き場所から直接たどる
         import types
         app_module = types.SimpleNamespace(**getattr(type(host.app).__init__, "__globals__", {}))
-    window_class = _make_window_class(tk, ttk, messagebox, filedialog)
+    window_class = _make_window_class(tk, ttk, messagebox, filedialog, simpledialog)
     state = {"window": None}
 
     def open_window():

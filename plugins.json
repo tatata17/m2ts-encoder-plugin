@@ -52,9 +52,9 @@
     {
       "file": "dvd_iso_encode_plugin.py",
       "title": "DVD の ISO をエンコードする",
-      "version": "2026.12.03.1",
-      "sha256": "343f522d87d4f4619a4a4744e7ab9eac127b8d2be168ecf2b940d5aa482547f2",
-      "notes": "途中で時刻が 0 に戻る DVD(録画機で作った DVD など)を、時刻を1本につないでから ffmpeg に渡すようにしました(音ずれ・処理の乱れを防ぎます)"
+      "version": "2026.12.03.2",
+      "sha256": "ed8ee48f66c2cbbc110aebbaaedf2bd02e14e592adac2b8cb7141b546332d0f7",
+      "notes": "出力するファイルの名前を、決められるようにしました(「出力名を決める...」)。いまの名前は、一覧の「状態」に出ます"
     }
   ]
 }
