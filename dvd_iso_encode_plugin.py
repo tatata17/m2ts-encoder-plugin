@@ -30,6 +30,12 @@ mkv / mp4 にします。ISO は、マウントも展開もせずに、そのま
   どちらも使えないときは、その タイトルセットの VOB(VTS_xx_1.VOB〜)を、そのままつないだ1本として出します
   (チャプター・音声の言語の名前・字幕は付きません。長さは見つもりです)。VOB が無いものは、取り出せません。
 
+傷のあるディスクから救い出した ISO・フォルダ(読めなかった所が 0 で埋まっているもの):
+  無変換の mkv は、読めなかった所で絵や音がとぎれたままのファイルになり、編集ソフトで開けなかったり、mp4 にできなかったりします。
+  「エンコードする」を選んで「傷のあるディスク用」にチェックを入れると、壊れたコマ・音を捨てて、絵が抜けた所は前のコマで、
+  音が抜けた所は無音で埋め、コマの数が一定の、ふつうのファイルにします(そのぶん、音声は AAC になります。mp4 のときは、
+  チャプターも付けません)。
+
 できないもの:
   ・コピーガード(CSS など)のかかった ISO は、読めません。中身が暗号化されているのを見つけたら、そのタイトルは「読めません」と出して、
     手を付けません(ガードを外すことは、しません)。
@@ -63,7 +69,7 @@ import threading
 import time
 
 PLUGIN_API_VERSION = 1
-PLUGIN_VERSION = "2026.12.03.6"
+PLUGIN_VERSION = "2026.12.04.1"
 
 MENU_LABEL = "DVD の ISO をエンコードする..."
 LOG_PREFIX = "[DVD] "
@@ -391,22 +397,34 @@ def continuous_time(chunks, info=None):
     映像・音声・字幕に同じだけ足すので、音ずれは起きない。データの中身は、時刻のほかは変えない。
     info を渡すと、info["joins"] に、つないだ回数を入れる。
     """
-    offset, expected, joins = 0, None, 0
+    offset, expected, joins, lost, holes, lost_total = 0, None, 0, 0, 0, 0
     for data in chunks:
         if len(data) % SECTOR:
             yield data                                   # セクタの区切りに合っていない(ふつうは無い)。さわらない
             continue
         block = None
         for o in range(0, len(data), SECTOR):
+            if data[o + 3] != 0xBA or data[o:o + 3] != b"\x00\x00\x01":
+                lost += 1                                # DVD のセクタの形をしていない = 読めずに 0 で埋まった所(傷)
+                lost_total += 1
+                continue
             if data[o + 17] == 0xBB and data[o + 14:o + 17] == b"\x00\x00\x01":
                 # 案内のセクタ: 00 00 01 BB(システムヘッダー)のあとに、00 00 01 BF(案内 PCI)が来る
                 at = o + 20 + (data[o + 18] << 8 | data[o + 19])
                 if data[at:at + 4] == b"\x00\x00\x01\xbf" and data[at + 6] == 0:
                     start = int.from_bytes(data[at + 19:at + 23], "big")
                     end = int.from_bytes(data[at + 23:at + 27], "big")
-                    if expected is not None and abs(start + offset - expected) > 45000:   # 0.5秒より大きく飛んだ
-                        offset = expected - start
-                        joins += 1
+                    if expected is not None:
+                        ahead = start + offset - expected
+                        # 読めなかった所をはさんで、そのぶんだけ時刻が先へ進んでいるのは、ほんとうの空き。詰めずに、そのまま残す
+                        # (詰めると、映像と音声が、傷のたびにずれていく)。目安は、失ったデータ 1秒 = 60KB 以上、として見る
+                        real_gap = lost > 0 and 0 <= ahead <= lost * SECTOR * 90000 // 60000 + 90000
+                        if real_gap:
+                            holes += 1
+                        elif abs(ahead) > 45000:         # 0.5秒より大きく飛んだ(場面のかたまりが変わって、時刻が戻った)
+                            offset = expected - start
+                            joins += 1
+                    lost = 0
                     expected = end + offset
                 continue
             if offset == 0 or data[o + 14:o + 17] != b"\x00\x00\x01":
@@ -427,7 +445,7 @@ def continuous_time(chunks, info=None):
                 at += 6 + length
         yield bytes(block) if block is not None else data
     if info is not None:
-        info["joins"] = joins
+        info["joins"], info["holes"], info["lost"] = joins, holes, lost_total
 
 
 # ----------------------------------------------------------------------
@@ -787,15 +805,22 @@ def check_output(folder, title, mode):
         raise DvdError(f"出力先の空きが足りません(空き {free // 1048576:,} MB / 必要な目安 {need // 1048576:,} MB)")
 
 
-def video_args(mode, title, encoder_args):
+def video_args(mode, title, encoder_args, repair=False):
     aspect = ["-aspect", title["aspect"]] if title.get("aspect") else []     # 目次が無いときは、映像に書いてある形のまま
     if mode == MODE_COPY:
         return ["-c:v", "copy"] + aspect
     if mode == MODE_IVTC and ivtc_usable(title):
-        chain = "fieldmatch,bwdif=mode=send_frame:deint=interlaced,decimate"
+        chain, rate = "fieldmatch,bwdif=mode=send_frame:deint=interlaced,decimate", "24000/1001"
     else:
-        chain = "bwdif=mode=send_frame:deint=interlaced"
-    return ["-vf", chain] + aspect + list(encoder_args) + ["-pix_fmt", "yuv420p"]
+        chain, rate = "bwdif=mode=send_frame:deint=interlaced", ""
+    source_rate = {"NTSC": "30000/1001", "PAL": "25"}.get(title.get("standard"), "")
+    fixed = []
+    if repair and source_rate:
+        # コマの数を一定にする。絵が抜けた所は、先に、前のコマをくり返して埋めておく(埋めずに「24コマに戻す」と、抜けたぶん短くなる)。
+        # 1秒あたりのコマ数が途中で変わらないファイルになる
+        chain = f"fps={source_rate}," + chain + (f",fps={rate}" if rate else "")
+        fixed = ["-fps_mode", "cfr"]
+    return ["-vf", chain] + fixed + aspect + list(encoder_args) + ["-pix_fmt", "yuv420p"]
 
 
 def unique_path(path):
@@ -811,7 +836,7 @@ def unique_path(path):
 
 def encode_title(ffmpeg, ffprobe, title, dst, mode, encoder_args, to_aac=False, display_name="",
                  progress=lambda f: None, log=lambda s: None, should_stop=lambda: False, on_process=lambda p: None,
-                 status=lambda s: None):
+                 status=lambda s: None, repair=False):
     """
     タイトル1つを dst(.mkv / .mp4)にする。できたファイルの場所を返す。できなければ DvdError。
     作りかけは「名前.part」に書き、最後まで行ったときだけ、本当の名前にする。
@@ -843,7 +868,10 @@ def encode_title(ffmpeg, ffprobe, title, dst, mode, encoder_args, to_aac=False, 
         with os.fdopen(handle, "w", encoding="utf-8", newline="\n") as f:
             f.write(chapter_text(title["chapters"] if len(title["chapters"]) > 1 else [], title["duration"]))
         cmd = [ffmpeg, "-hide_banner", "-loglevel", "warning", "-nostdin", "-y", "-nostats", "-progress", "pipe:1",
-               "-probesize", str(size), "-analyzeduration", "600M", "-fflags", "+genpts"]
+               "-probesize", str(size), "-analyzeduration", "600M"]
+        repair = repair and mode != MODE_COPY
+        # 傷のあるディスク用: 壊れたコマ・壊れた音は、止まらずに捨てて先へ進む
+        cmd += ["-fflags", "+genpts+discardcorrupt", "-err_detect", "ignore_err"] if repair else ["-fflags", "+genpts"]
         if subs:
             cmd += ["-palette", title["palette"]]         # 字幕の色(DVD の目次に書いてある16色)
         # -thread_queue_size: 入力が2つ(映像と、チャプターの一覧)あると、ffmpeg は入力ごとに読む係を立てて、少しずつ受けわたす。
@@ -852,9 +880,14 @@ def encode_title(ffmpeg, ffprobe, title, dst, mode, encoder_args, to_aac=False, 
                 "-map", f"0:{video['index']}"]
         for stream, _info in audio + subs:
             cmd += ["-map", f"0:{stream['index']}"]
-        cmd += ["-map_metadata", "-1", "-map_chapters", "1"] + video_args(mode, title, encoder_args)
+        # 傷のあるディスク用で mp4 にするときは、チャプターを付けない(mp4 のチャプターは、編集ソフトがつまずくことがあるので、素直な形にする)
+        cmd += ["-map_metadata", "-1", "-map_chapters", "-1" if repair and container == "mp4" else "1"]
+        cmd += video_args(mode, title, encoder_args, repair)
         for number, (stream, info) in enumerate(audio):
-            if to_aac and mode != MODE_COPY:
+            if repair:
+                # 音が抜けた所には無音を入れて、映像と長さをそろえる(編集ソフトや mp4 は、時刻のとびに弱いので)
+                cmd += [f"-filter:a:{number}", "aresample=async=1:first_pts=0", f"-c:a:{number}", "aac", f"-b:a:{number}", "192k"]
+            elif to_aac and mode != MODE_COPY:
                 cmd += [f"-c:a:{number}", "aac", f"-b:a:{number}", "192k"]
             elif stream["codec"].startswith("pcm"):       # DVD の LPCM は、そのままでは入れられないので、形だけ変える
                 cmd += [f"-c:a:{number}"] + (["flac"] if container == "mkv" else ["aac", f"-b:a:{number}", "256k"])
@@ -957,8 +990,14 @@ def encode_title(ffmpeg, ffprobe, title, dst, mode, encoder_args, to_aac=False, 
         if feed_error:
             raise DvdError(feed_error[0])
         title["short"] = state.get("short", "")
+        title["damaged"] = False
         if title["short"]:
             log("途中までしか取り出せませんでした: " + title["short"])
+        if state.get("lost"):
+            log(f"読めずに 0 で埋まっている所が {state['holes']} か所(あわせて {state['lost'] * SECTOR / 1048576:,.2f} MB)ありました。"
+                + ("壊れたコマ・音は捨てて、絵と音の長さをそろえました" if repair else
+                   "そこでは、絵や音が乱れます。編集ソフトや mp4 で困るときは、「傷のあるディスク用」にチェックを入れて、エンコードしなおしてください"))
+            title["damaged"] = True
         if state.get("joins"):
             log(f"時刻が途中で 0 に戻る所が {state['joins']} か所あったので、1本につないでから渡しました")
         if proc.returncode != 0 or not os.path.isfile(tmp) or os.path.getsize(tmp) == 0:
@@ -1076,7 +1115,7 @@ def _make_window_class(tk, ttk, messagebox, filedialog, simpledialog):
             super().__init__(host.app)
             self.host, self.app_module = host, app_module
             self.title(WINDOW_TITLE)
-            self.geometry("1120x640")
+            self.geometry("1120x670")
             self.minsize(900, 460)
             self._queue = queue.Queue()
             self._worker = None                    # 本体は、閉じるときにこの2つ(_worker / _request_stop)を見る
@@ -1115,6 +1154,13 @@ def _make_window_class(tk, ttk, messagebox, filedialog, simpledialog):
             self.qp_box.pack(side=tk.LEFT, padx=(4, 0))
             self.aac_check = ttk.Checkbutton(row, text="音声を AAC にする(チェックなし = DVD の音声のまま)", variable=self.aac_var)
             self.aac_check.pack(side=tk.LEFT, padx=(18, 0))
+            row = ttk.Frame(self, padding=(10, 4, 10, 0))
+            row.pack(fill=tk.X)
+            self.repair_var = tk.BooleanVar(value=bool(settings.get(SETTINGS_PREFIX + "repair", False)))
+            self.repair_check = ttk.Checkbutton(
+                row, variable=self.repair_var,
+                text="傷のあるディスク用(壊れたコマ・音は捨てて、絵と音の長さをそろえる。編集ソフトや mp4 で開けるファイルにします。音声は AAC になります)")
+            self.repair_check.pack(side=tk.LEFT)
             row = ttk.Frame(self, padding=(10, 6, 10, 0))
             row.pack(fill=tk.X)
             ttk.Label(row, text="出力先(空 = ISO と同じフォルダ):").pack(side=tk.LEFT)
@@ -1183,6 +1229,7 @@ def _make_window_class(tk, ttk, messagebox, filedialog, simpledialog):
             self.container_box.configure(state="disabled" if copy else "readonly")
             self.qp_box.state(["disabled" if copy else "!disabled"])
             self.aac_check.state(["disabled" if copy else "!disabled"])
+            self.repair_check.state(["disabled" if copy else "!disabled"])
 
         def _checked(self):
             return [(n, k) for n, source in enumerate(self.sources) for k, title in enumerate(source["titles"])
@@ -1411,6 +1458,8 @@ def _make_window_class(tk, ttk, messagebox, filedialog, simpledialog):
             settings[SETTINGS_PREFIX + "mode"], settings[SETTINGS_PREFIX + "container"] = mode, self.container_var.get()
             settings[SETTINGS_PREFIX + "aac"], settings[SETTINGS_PREFIX + "qp"] = bool(self.aac_var.get()), qp
             settings[SETTINGS_PREFIX + "out"] = out
+            settings[SETTINGS_PREFIX + "repair"] = bool(self.repair_var.get())
+            self._repair = bool(self.repair_var.get())
             try:
                 self.host.save_settings()
             except Exception:  # noqa: BLE001
@@ -1449,10 +1498,14 @@ def _make_window_class(tk, ttk, messagebox, filedialog, simpledialog):
                                          progress=lambda f: self._queue.put(("progress", f)), log=log,
                                          should_stop=lambda: self._stop,
                                          on_process=lambda proc: setattr(self, "_proc", proc),
-                                         status=lambda text, heading=heading: self._queue.put(("status", heading + " … " + text)))
+                                         status=lambda text, heading=heading: self._queue.put(("status", heading + " … " + text)),
+                                         repair=getattr(self, "_repair", False))
                     update = {"state": "できました: " + os.path.basename(final)
                               + ("(PAL なので、しま消しでエンコードしました)" if mode == MODE_IVTC and not ivtc_usable(title) else ""),
                               "tag": "ok", "done": True}
+                    if title.get("damaged"):             # 読めなかった所(0 で埋まった所)があった
+                        update["state"] += "(読めなかった所があります。くわしくはログに)"
+                        update["tag"] = "warn"
                     if title.get("short"):               # VOB が足りず、途中まで
                         update = {"state": "途中までできました: " + os.path.basename(final) + "(" + title["short"] + ")",
                                   "tag": "warn", "done": True}
