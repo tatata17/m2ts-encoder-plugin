@@ -13,7 +13,12 @@ m2ts-encoder のプラグイン: 読みにくいディスクを ISO に救い出
   読めなかった所は、ISO の中では 0 で埋めます。途中で中止しても、そこまでの ISO は使えます。
   同じ出力先でもう一度始めると、続きから(読めた所は読みなおさずに)やります。進みぐあいは「名前.iso.rescue.json」に残します。
 
+  続きにするのは、同じディスクのときだけです。名前と大きさのほか、ディスクごとに違う部分(作った日時など)を読みくらべて確かめます
+  (録画機で作ったディスクは、どれも同じ名前になるため)。別のディスクなら、「名前 (2).iso」のように、別の名前で最初から写します。
+
 終わると、読めなかった所が、どのファイルの・どのあたりなのか(VIDEO_TS\\VTS_02_3.VOB の 512MB のあたり、など)を出します。
+ファイルの一覧は、ISO9660 という形式の目次から読みます。UDF という形式の目次しか無いディスク(BD や、一部の DVD)では、
+読めた量と読めなかった量だけを出し、どのファイルかは出ません。
 できた ISO は、「DVD の ISO をエンコードする」に、そのまま渡せます(読めなかった所は、絵や音が乱れます)。
 
 できないこと:
@@ -37,7 +42,7 @@ import threading
 import time
 
 PLUGIN_API_VERSION = 1
-PLUGIN_VERSION = "2026.12.03.2"
+PLUGIN_VERSION = "2026.12.03.3"
 
 MENU_LABEL = "読みにくいディスクを ISO に救い出す..."
 LOG_PREFIX = "[ディスク救出] "
@@ -216,12 +221,14 @@ def save_map(path, states, label):
     os.replace(tmp, path)
 
 
-def load_map(path, sectors):
-    """前の続きの記録。無い・大きさが違う(別のディスク)なら None"""
+def load_map(path, sectors, label=None):
+    """前の続きの記録。無い・大きさが違う・ディスクの名前が違う(= 別のディスク)なら None"""
     try:
         with open(path, encoding="utf-8") as f:
             data = json.load(f)
         if data.get("sectors") != sectors:
+            return None
+        if label is not None and str(data.get("label") or "") != label:
             return None
         states = bytearray(sectors)
         for start, count, value in data.get("runs", []):
@@ -229,6 +236,33 @@ def load_map(path, sectors):
         return states
     except (OSError, ValueError, TypeError):
         return None
+
+
+IDENTITY_SECTORS = (16, 17, 18, 256, 257)      # ディスクごとに違う中身が入っている所(作った日時・名前など)
+
+
+def same_disc(device, iso_path, states):
+    """
+    前に途中まで写した ISO と、いまドライブに入っているディスクが、同じものか。
+    名前と大きさが同じでも、別のディスクのことがある(録画機で作ったディスクは、どれも同じ名前になる)。
+    そこで、ディスクごとに中身が違うセクタ(作った日時などが入っている)を、ISO に写してある分と読みくらべる。
+    1つでも違えば、別のディスク。くらべられるセクタが1つも無ければ(そこが読めないディスク)、同じとみなす。
+    """
+    try:
+        with open(iso_path, "rb") as f:
+            for sector in IDENTITY_SECTORS:
+                if sector >= len(states) or states[sector] != GOOD:
+                    continue
+                try:
+                    now = device.read(sector, 1)
+                except OSError:
+                    continue
+                f.seek(sector * SECTOR)
+                if f.read(SECTOR) != now:
+                    return False
+    except OSError:
+        return False
+    return True
 
 
 def counts(states):
@@ -413,7 +447,7 @@ def summary(states, iso_path):
     holes = [(start, count) for start, count, value in runs_of(states) if value != GOOD]
     files = iso_files(iso_path)
     if not files:
-        lines.append("ディスクの目次(ファイルの一覧)が読めなかったので、どのファイルかは分かりません。")
+        lines.append("どのファイルかは、出せません(ISO9660 の目次が無い = UDF だけのディスクか、目次のある所が読めませんでした)。")
         return "\n".join(lines)
     lines.append("")
     lines.append("読めなかった所があるファイル:")
@@ -615,7 +649,10 @@ def _make_window_class(tk, ttk, messagebox, filedialog):
                 self._device = device
                 name = re.sub(r'[\\/:*?"<>|\x00-\x1f]', "_", device.label).strip(" .") or "DISC"
                 iso_path = os.path.join(folder, name + ".iso")
-                states = load_map(iso_path + ".rescue.json", device.sectors) if os.path.exists(iso_path) else None
+                states = load_map(iso_path + ".rescue.json", device.sectors, device.label) if os.path.exists(iso_path) else None
+                if states is not None and not same_disc(device, iso_path, states):
+                    log("同じ名前・同じ大きさの ISO がありますが、中身が別のディスクのものでした。続きにはせず、別の名前で最初から写します")
+                    states = None
                 if states is None and os.path.exists(iso_path):
                     number = 2                           # 別のディスクの ISO がある: 上書きしないで、別の名前に
                     while os.path.exists(os.path.join(folder, f"{name} ({number}).iso")):
