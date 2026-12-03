@@ -10,7 +10,7 @@
 
 更新するときは、同じ名前のファイルを新しいものに置きかえて、起動しなおします。
 本体(2026.11.30.4 から)の「ツール」→「プラグインを更新...」を使うと、新しい版をまとめて入れられます
-(対象は、下の表のうち `plex_format_plugin.py` / `mono_bilingual_fix_plugin.py` / `comb_fix.py` / `audio_balance_fix_plugin.py` / `interleave_fix_plugin.py` / `ts_drop_check_plugin.py` / `cm_collector_plugin.py` / `dvd_iso_encode_plugin.py` / `disc_rescue_plugin.py` の9本です)。
+(対象は、下の表のうち `plex_format_plugin.py` / `mono_bilingual_fix_plugin.py` / `comb_fix.py` / `audio_balance_fix_plugin.py` / `interleave_fix_plugin.py` / `ts_drop_check_plugin.py` / `cm_collector_plugin.py` / `dvd_iso_encode_plugin.py` / `disc_rescue_plugin.py` / `video_repair_plugin.py` の10本です)。
 プラグインのしくみは、[プラグインの説明](https://tatata17.github.io/m2ts-encoder/plugins.html)を見てください。
 
 ## プラグインの一覧
@@ -27,6 +27,7 @@
 | `cm_collector_plugin.py` | CMを収集する... | 録画(ts / m2ts / mp4 / mkv)から CM を見つけて、1本ずつ「CMライブラリ」のフォルダに記録します(9枚の画像と、長さ・番組名・放送日など)。CM がつながっている所の候補は自動で出し(音の途切れ・絵の切りかわり・右上の局のロゴが消えている所を手がかりにします)、CM と CM の境目は、画面で確かめて手で直します。同じ CM をもう一度見つけたときは、新しく記録せず、放送された回数だけを増やします。Tesseract(日本語のデータつき)が入っていれば、画像の文字も読み取って残します。録画は読むだけで、変更しません。 |
 | `dvd_iso_encode_plugin.py` | DVD の ISO をエンコードする... | DVD-Video の ISO(または VIDEO_TS フォルダ)から、タイトル(本編・特典など)を選んで mkv / mp4 にします。ISO は、マウントも展開もせずに、そのまま読みます。映像は「エンコードする(しま消し)」「エンコードする(24コマに戻す)」「無変換で mkv に入れる」から選べます。音声は全トラック(言語の名前つき)、チャプター、字幕(mkv のとき)を残します。コピーガードのかかったものは読めません(外すことはしません)。元のファイルは読むだけで、変更しません。 |
 | `disc_rescue_plugin.py` | 読みにくいディスクを ISO に救い出す... | 傷や劣化でコピーできない DVD / CD / BD のデータを、読める所だけでも ISO ファイルに写し取ります。読めない所は後まわしにして先に全体を読み、あとから細かく読みなおします。途中で中止でき、あとで続きからやれます。終わると、読めなかった所がどのファイルのどのあたりかを出します。ドライブがディスクを認識しないものは読めません。コピーガードは外しません。ディスクは読むだけです。Windows 専用です。 |
+| `video_repair_plugin.py` | 壊れた動画を直す... | 再生はできるのに、編集ソフトで開けない・mp4 にできない動画(傷のあるディスクから救い出したもの、途中で途切れた録画など)を、ふつうに扱えるファイルに作りなおします。「エンコードしなおす」は、壊れたコマ・音を捨てて、絵が抜けた所は前のコマで、音が抜けた所は無音で埋めます。「入れなおすだけ」は、無変換で、時刻と入れものだけ直します。元のファイルは変更せず、となりに「名前_直し」として置きます。 |
 
 どれも、元のファイルは消しません(同じ名前で置きかえるときは、元のファイルを「名前.old」として残します)。
 くわしい使い方は、それぞれのファイルの先頭に書いてあります。
