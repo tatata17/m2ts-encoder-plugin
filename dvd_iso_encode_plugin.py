@@ -3,7 +3,8 @@
 m2ts-encoder のプラグイン: DVD の ISO をエンコードする
 
 DVD-Video の ISO ファイル(中に VIDEO_TS が入っているもの)や、VIDEO_TS フォルダから、タイトル(本編・特典など)を選んで、
-mkv / mp4 にします。ISO は、マウントも展開もせずに、そのまま読みます。元の ISO・フォルダは読むだけで、変更しません。
+mkv / mp4 にします。VOB のファイルを、じかに選ぶこともできます(目次を使わないので、チャプター・言語の名前・字幕は付きません。
+VTS_01_1.VOB、VTS_01_2.VOB… をいっしょに選ぶと、つないで1本にします)。ISO は、マウントも展開もせずに、そのまま読みます。元の ISO・フォルダは読むだけで、変更しません。
 
 流れ:
   1. ISO(または VIDEO_TS フォルダ)を足す … 中のタイトルが、長さ・チャプター数・音声・字幕つきで一覧に出ます。
@@ -69,7 +70,7 @@ import threading
 import time
 
 PLUGIN_API_VERSION = 1
-PLUGIN_VERSION = "2026.12.04.1"
+PLUGIN_VERSION = "2026.12.04.3"
 
 MENU_LABEL = "DVD の ISO をエンコードする..."
 LOG_PREFIX = "[DVD] "
@@ -319,8 +320,67 @@ def raw_title(source, vts, number):
             "note": "目次(IFO)が使えないので、VOB をそのままつなぎます(チャプター・言語の名前・字幕は付きません)"}
 
 
-def open_source(path):
-    return FolderSource(path) if os.path.isdir(path) else IsoSource(path)
+class VobSource:
+    """VOB のファイルを、じかに選んだもの(1本、または、つなげて1本にする何本か)。目次(IFO)は使わない"""
+
+    def __init__(self, paths):
+        self.paths = list(paths)
+        self.path = self.paths[0]
+        self.files = {}
+        self.name = vob_group_name(self.paths)
+        for path in self.paths:
+            if not os.path.isfile(path):
+                raise DvdError(f"{os.path.basename(path)} が見つかりません")
+
+    def vob_parts(self, _vts=1):
+        try:
+            return [(path, 0, os.path.getsize(path)) for path in self.paths]
+        except OSError as e:
+            raise DvdError(f"VOB を読めませんでした: {e}")
+
+    def title(self):
+        found = raw_title(self, 1, 1)
+        found["note"] = ("VOB をそのまま読みます" if len(self.paths) == 1 else f"VOB {len(self.paths)} 本を、順につなぎます") \
+            + "(目次を使わないので、チャプター・言語の名前・字幕は付きません)"
+        return found
+
+
+_VOB_NAME = re.compile(r"(VTS_\d\d)_([1-9])\.VOB", re.IGNORECASE)
+
+
+def vob_group_name(paths):
+    """出力するファイルの名前のもと。VTS_01_1.VOB〜VTS_01_3.VOB なら「VTS_01_1-3」、1本なら、そのファイルの名前"""
+    stems = [os.path.splitext(os.path.basename(p))[0] for p in paths]
+    matches = [_VOB_NAME.fullmatch(os.path.basename(p)) for p in paths]
+    if len(paths) > 1 and all(matches):
+        return f"{matches[0].group(1).upper()}_{matches[0].group(2)}-{matches[-1].group(2)}"
+    return stems[0] if len(stems) == 1 else f"{stems[0]}-{stems[-1]}"
+
+
+def group_vobs(paths):
+    """
+    選んだ VOB を、取り出す単位にまとめる。同じフォルダの VTS_01_1.VOB、VTS_01_2.VOB… は、番号の順につないで1本にする
+    (DVD は、1つの映像を 1GB ごとに、こう分けて入れている)。それ以外の名前の VOB(メニューの VTS_01_0.VOB もふくむ)は、1本ずつ。
+    戻り値: [[つなぐファイル…]…]
+    """
+    groups, order = {}, []
+    for path in paths:
+        match = _VOB_NAME.fullmatch(os.path.basename(path))
+        key = (os.path.normcase(os.path.dirname(os.path.abspath(path))), match.group(1).upper()) if match else ("", os.path.normcase(os.path.abspath(path)))
+        if key not in groups:
+            groups[key] = []
+            order.append(key)
+        if path not in groups[key]:
+            groups[key].append(path)
+    return [sorted(groups[key], key=lambda p: os.path.basename(p).upper()) for key in order]
+
+
+def open_source(path, vobs=None):
+    if vobs:
+        return VobSource(vobs)
+    if os.path.isdir(path):
+        return FolderSource(path)
+    return VobSource([path]) if path.lower().endswith(".vob") else IsoSource(path)
 
 
 def read_ranges(parts, ranges, should_stop=lambda: False, chunk=4 * 1024 * 1024):
@@ -483,6 +543,8 @@ def read_titles(source):
               "audio": [{"id", "language", "codec", "channels"}…], "subs": [{"id", "language"}…], "palette": "色,色…",
               "aspect": "16:9" / "4:3", "standard": "NTSC" / "PAL", "angles": 数, "note": 文}…]
     """
+    if isinstance(source, VobSource):
+        return [source.title()]
     try:
         vmg = read_ifo(source, "VIDEO_TS.IFO", b"DVDVIDEO-VMG")
     except DvdError:
@@ -1124,7 +1186,7 @@ def _make_window_class(tk, ttk, messagebox, filedialog, simpledialog):
             self._closed = False
             self.sources = []                      # [{"path", "name", "titles": [...], "state"}]
             settings = host.settings
-            self.status_var = tk.StringVar(value="ISO か VIDEO_TS フォルダを足してください")
+            self.status_var = tk.StringVar(value="ISO・VIDEO_TS フォルダ・VOB のどれかを足してください")
             self.hint_var = tk.StringVar(value="")
             mode = str(settings.get(SETTINGS_PREFIX + "mode", MODE_DEINT))
             self.mode_var = tk.StringVar(value=mode if mode in (MODE_DEINT, MODE_IVTC, MODE_COPY) else MODE_DEINT)
@@ -1197,6 +1259,8 @@ def _make_window_class(tk, ttk, messagebox, filedialog, simpledialog):
             self.iso_button.pack(side=tk.LEFT)
             self.folder_button = ttk.Button(ops, text="VIDEO_TS フォルダを選ぶ...", command=self._choose_folder)
             self.folder_button.pack(side=tk.LEFT, padx=(6, 0))
+            self.vob_button = ttk.Button(ops, text="VOB を選ぶ...", command=self._choose_vob)
+            self.vob_button.pack(side=tk.LEFT, padx=(6, 0))
             self.toggle_button = ttk.Button(ops, text="選んだ行のチェックを切りかえる", command=self._toggle)
             self.toggle_button.pack(side=tk.LEFT, padx=(6, 0))
             self.name_button = ttk.Button(ops, text="出力名を決める...", command=self._rename)
@@ -1237,7 +1301,8 @@ def _make_window_class(tk, ttk, messagebox, filedialog, simpledialog):
 
         def _update_buttons(self):
             busy = self._busy()
-            for button in (self.iso_button, self.folder_button, self.toggle_button, self.clear_button, self.name_button):
+            for button in (self.iso_button, self.folder_button, self.vob_button, self.toggle_button, self.clear_button,
+                           self.name_button):
                 button.state(["disabled" if busy else "!disabled"])
             self.start_button.state(["disabled" if busy or not self._checked() else "!disabled"])
             self.stop_button.state(["!disabled" if busy else "disabled"])
@@ -1247,10 +1312,10 @@ def _make_window_class(tk, ttk, messagebox, filedialog, simpledialog):
             iid = f"s{n}"
             if self.tree.exists(iid):
                 self.tree.delete(*self.tree.get_children(iid))
-                self.tree.item(iid, values=("", "", "", "", "", "", self._source_state(source)),
+                self.tree.item(iid, text=self._source_label(source), values=("", "", "", "", "", "", self._source_state(source)),
                                tags=(("ng",) if source.get("failed") else ()))
             else:
-                self.tree.insert("", tk.END, iid=iid, text=os.path.basename(source["path"].rstrip("\\/")) or source["path"],
+                self.tree.insert("", tk.END, iid=iid, text=self._source_label(source),
                                  open=True, values=("", "", "", "", "", "", self._source_state(source)),
                                  tags=(("ng",) if source.get("failed") else ()))
             for k, title in enumerate(source["titles"]):
@@ -1272,6 +1337,13 @@ def _make_window_class(tk, ttk, messagebox, filedialog, simpledialog):
                 self.tree.item(iid, values=values, tags=tags)
             else:
                 self.tree.insert(f"s{n}", tk.END, iid=iid, text=f"タイトル {title['number']}", values=values, tags=tags)
+
+        @staticmethod
+        def _source_label(source):
+            vobs = source.get("vobs")
+            if vobs and len(vobs) > 1:
+                return f"{os.path.basename(vobs[0])} 〜 {os.path.basename(vobs[-1])}({len(vobs)} 本)"
+            return os.path.basename(source["path"].rstrip("\\/")) or source["path"]
 
         def _source_state(self, source):
             text = source.get("state", "")
@@ -1327,7 +1399,7 @@ def _make_window_class(tk, ttk, messagebox, filedialog, simpledialog):
                 TkinterDnD._require(self)
                 self.tree.drop_target_register(DND_FILES)
                 self.tree.dnd_bind("<<Drop>>", self._on_drop)
-                self.hint_var.set("一覧に ISO(または VIDEO_TS フォルダ)をドラッグ&ドロップしても追加できます")
+                self.hint_var.set("一覧に ISO・VIDEO_TS フォルダ・VOB をドラッグ&ドロップしても追加できます")
             except Exception:  # noqa: BLE001
                 self.hint_var.set("ドラッグ&ドロップを使うには、コマンドプロンプトで  pip install tkinterdnd2  を実行して"
                                   "再起動してください(使わなくても、「ISO を選ぶ」から追加できます)")
@@ -1342,6 +1414,12 @@ def _make_window_class(tk, ttk, messagebox, filedialog, simpledialog):
         def _choose_iso(self):
             chosen = filedialog.askopenfilenames(parent=self, title="DVD の ISO を選ぶ(複数選べます)",
                                                  filetypes=[("ISO", "*.iso *.img"), ("すべてのファイル", "*.*")])
+            self.add_paths(list(chosen or ()))
+
+        def _choose_vob(self):
+            chosen = filedialog.askopenfilenames(
+                parent=self, title="VOB を選ぶ(複数選べます。VTS_01_1.VOB、VTS_01_2.VOB… は、つないで1本にします)",
+                filetypes=[("VOB", "*.vob"), ("すべてのファイル", "*.*")])
             self.add_paths(list(chosen or ()))
 
         def _choose_folder(self):
@@ -1360,21 +1438,24 @@ def _make_window_class(tk, ttk, messagebox, filedialog, simpledialog):
                 return
             known = {os.path.normcase(os.path.abspath(s["path"])): n for n, s in enumerate(self.sources)}
             todo = []
-            for path in paths:
-                path = os.path.normpath(str(path))
-                if not os.path.exists(path):
-                    continue
+            paths = [os.path.normpath(str(path)) for path in paths]
+            paths = [path for path in paths if os.path.exists(path)]
+            vob_files = [path for path in paths if os.path.isfile(path) and path.lower().endswith(".vob")]
+            # VOB は、つなぐ単位にまとめてから足す(VTS_01_1.VOB + VTS_01_2.VOB → 1つ)。ほかは、1つずつ
+            entries = [(path, None) for path in paths if path not in vob_files] + [(group[0], group) for group in group_vobs(vob_files)]
+            for path, vobs in entries:
                 key = os.path.normcase(os.path.abspath(path))
                 if key in known:
                     # もう一覧にある場所を、もう一度選んだ: 中身を読みなおす(ディスクを入れかえた・取り出しなおしたい、など)
                     n = known[key]
                     if n not in todo:
-                        self.sources[n].update({"titles": [], "state": "中身を調べなおしています...", "failed": False})
+                        self.sources[n].update({"titles": [], "state": "中身を調べなおしています...", "failed": False,
+                                                "vobs": vobs})
                         self._refresh_source(n)
                         todo.append(n)
                     continue
                 known[key] = len(self.sources)
-                self.sources.append({"path": path, "name": "", "titles": [], "state": "中身を調べています..."})
+                self.sources.append({"path": path, "name": "", "titles": [], "state": "中身を調べています...", "vobs": vobs})
                 self._refresh_source(len(self.sources) - 1)
                 todo.append(len(self.sources) - 1)
             if not todo:
@@ -1391,7 +1472,7 @@ def _make_window_class(tk, ttk, messagebox, filedialog, simpledialog):
                     break
                 path = self.sources[n]["path"]
                 try:
-                    source = open_source(path)
+                    source = open_source(path, self.sources[n].get("vobs"))
                     titles = [t for t in read_titles(source) if t.get("error") or t.get("raw") or t["duration"] >= TITLE_MIN_SEC]
                     good = [t for t in titles if not t.get("error")]
                     for title in good:

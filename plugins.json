@@ -52,9 +52,9 @@
     {
       "file": "dvd_iso_encode_plugin.py",
       "title": "DVD の ISO をエンコードする",
-      "version": "2026.12.04.1",
-      "sha256": "0882c5ec0a2b2074fd8faba9d03f9affbf722b2f0b4acd27045b258e621c625e",
-      "notes": "傷のあるディスクから救い出したもの向けの直し: 読めなかった所で、絵と音がずれていくのを直しました。「傷のあるディスク用」にチェックを入れてエンコードすると、編集ソフトや mp4 で開けるファイルにします"
+      "version": "2026.12.04.3",
+      "sha256": "d8c514a216a54745ded775bc956e9346bac5fabaf468982cf900f5109bdbabd9",
+      "notes": "VOB のファイルを、じかに選べるようにしました(「VOB を選ぶ...」。VTS_01_1.VOB、VTS_01_2.VOB… をいっしょに選ぶと、つないで1本にします)"
     },
     {
       "file": "disc_rescue_plugin.py",
