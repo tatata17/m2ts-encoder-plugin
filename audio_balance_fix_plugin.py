@@ -5,11 +5,13 @@ m2ts-encoder のプラグイン: 左右の音量差を直す
 片方のチャンネル(たいていは左)だけ音が小さい動画を、左右がそろった音声に作りなおします。
 映像はエンコードしなおしません(音声だけを作りなおします)。
 
-やること(もとにしたバッチと同じ決め方です):
+やること(もとにしたバッチの決め方から、上げる量の上限だけ広げてあります):
   1. 左と右の音量を、それぞれ測る(平均と最大)
-  2. 小さいほうを、平均の差のぶんだけ上げる
-       ・上げたあとの最大が -3 dB を超えないところまで(音割れを避ける)
-       ・上げる量は、最大 24 dB まで
+  2. 小さいほうを、平均の差のぶんだけ上げる(左右の平均が、そろうところまで)
+       ・上げたあとの最大が -3 dB を超えるぶんは、6 dB までなら、次のリミッターが押さえる(それより超えるときは、そこまでで止める)
+       ・上げる量は、最大 40 dB まで
+       ・差がとても大きい(20 dB をこえる)ときは、小さいほうに、ほとんど音が入っていないことが多い。上げると雑音も
+         いっしょに大きくなるので、結果を耳で確かめること
   3. リミッターをかけて、AAC(192 kbps)にする
   4. できたファイルの音声: 1本目=左右をそろえた音声 / 2本目=元の音声(そのまま)
      元のファイルに音声が2本以上あるときは、1本目だけを直し、2本目から先はそのまま写します(1本も落としません)
@@ -34,7 +36,7 @@ import sys
 import threading
 
 PLUGIN_API_VERSION = 1
-PLUGIN_VERSION = "2026.12.02.2"
+PLUGIN_VERSION = "2026.12.05.1"
 
 MENU_LABEL = "左右の音量差を直す..."
 WINDOW_TITLE = "左右の音量差を直す"
@@ -59,7 +61,9 @@ _NO_WINDOW = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
 
 MIN_DIFF_DB = 1.0        # 左右の平均の差がこれより小さければ、直さない
 PEAK_CEILING_DB = -3.0   # 上げたあとの最大が、これを超えないようにする
-MAX_GAIN_DB = 24.0       # 上げる量の上限
+BIG_GAIN_DB = 20.0       # これより大きく上げたときは、雑音が目立つかもしれない、と知らせる
+MAX_GAIN_DB = 40.0       # 上げる量の上限(片方がほとんど入っていない録画でも、差のぶんを上げきれるように)
+LIMITER_ROOM_DB = 6.0    # 最大が -3 dB を超えても、ここまでは上げる(超えたぶんは、あとのリミッターが押さえる)
 _VOLUME_LINE = re.compile(r"Parsed_volumedetect_(\d+).*?(mean_volume|max_volume):\s*(-?[\d.]+|-?inf)\s*dB")
 
 
@@ -111,7 +115,8 @@ def measure(ffmpeg, path, duration=0.0, progress=lambda f: None, should_stop=lam
 def decide_gain(left, right):
     """
     どちらを、どれだけ上げるかを決める。戻り値: (上げる側 "L"/"R"/"", 上げる量 dB, 決めた理由)
-      平均の差のぶんだけ上げる。ただし、上げたあとの最大が -3 dB を超えない量まで。上限は 24 dB。
+      平均の差のぶんだけ上げる。上げたあとの最大が -3 dB を超えるぶんは、6 dB までならリミッターに任せて、そのまま上げる
+      (それより超えるときは、そこまでで止める)。上限は 40 dB。
     """
     (l_mean, l_max), (r_mean, r_max) = left, right
     if l_mean == float("-inf") and r_mean == float("-inf"):
@@ -124,10 +129,12 @@ def decide_gain(left, right):
         return "", 0.0, f"左右の差がほとんどありません({diff:.1f} dB)"
     gain, reason = diff, "平均の差"
     safe = round(PEAK_CEILING_DB - quiet_max, 1)
-    if gain > safe:
-        gain, reason = safe, "音割れを避けるため、差のぶんより少なめ"
+    if gain > safe + LIMITER_ROOM_DB:
+        gain, reason = round(safe + LIMITER_ROOM_DB, 1), "音割れを避けるため、差のぶんより少なめ"
+    elif gain > safe:
+        reason = "平均の差(いちばん大きい音は、リミッターで押さえます)"
     if gain > MAX_GAIN_DB:
-        gain, reason = MAX_GAIN_DB, "上限の 24 dB"
+        gain, reason = MAX_GAIN_DB, f"上限の {MAX_GAIN_DB:.0f} dB"
     if gain <= 0:
         return "", 0.0, "これ以上は上げられません(小さいほうの最大が、すでに -3 dB に届いています)"
     return side, round(gain, 1), reason
@@ -187,6 +194,10 @@ def process_file(path, tools, options, app_module=None, log=lambda s: None, prog
     if not side:
         return {"state": reason, "tag": "skip", "values": values, "detail": reason}
     detail = f"{values['gain']}(決めかた: {reason})"
+    if gain > BIG_GAIN_DB:
+        note = f"差が大きい({gain:.1f} dB)ので、上げた側の雑音が目立つかもしれません。耳で確かめてください"
+        detail += " / " + note
+        log(note)
     if check_only:
         return {"state": "調べました(直していません): " + values["gain"], "tag": "warn", "values": values, "detail": detail}
     target = output_path_for(path)
