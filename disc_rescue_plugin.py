@@ -8,7 +8,10 @@ m2ts-encoder のプラグイン: 読みにくいディスクを ISO に救い出
 やり方(データ救出の定番の手順です):
   1. 速く読む   … 先頭から大きなかたまりで読む。読めない所に当たったら、そこは後まわしにして、先へ飛ぶ。
                    飛ぶ幅は、読めないのが続くほど大きくする(傷のかたまりを、早く通りぬけるため)
-  2. 細かく読む … 後まわしにした所を、1セクタ(2048バイト)ずつ読む。読めない所の両端から、内側へ詰めていく
+                   「読めない」が、すぐに返ってきたときは、傷ではなく、ドライブがまだ立ちなおっていないだけのことが多いので、
+                   先へ飛ばずに、少し待って読みなおす
+  2. 細かく読む … 後まわしにした所を、まず、もう一度かたまりで読む(飛びこえた中には、読める所が多い)。
+                   それでも読めない所を、1セクタ(2048バイト)ずつ読む。読めない所の両端から、内側へ詰めていく
   3. やり直す   … それでも読めなかったセクタを、決めた回数だけ、読みなおす(何度かやると、読めることがある)
   読めなかった所は、ISO の中では 0 で埋めます。途中で中止しても、そこまでの ISO は使えます。
   同じ出力先でもう一度始めると、続きから(読めた所は読みなおさずに)やります。進みぐあいは「名前.iso.rescue.json」に残します。
@@ -42,7 +45,7 @@ import threading
 import time
 
 PLUGIN_API_VERSION = 1
-PLUGIN_VERSION = "2026.12.03.3"
+PLUGIN_VERSION = "2026.12.05.1"
 
 MENU_LABEL = "読みにくいディスクを ISO に救い出す..."
 LOG_PREFIX = "[ディスク救出] "
@@ -50,6 +53,8 @@ SETTINGS_PREFIX = "plugin_disc_rescue_"
 SECTOR = 2048
 BLOCK = 32                           # 速く読むときの、ひとかたまり(セクタ数。32 = 64KB)
 SKIP_MAX = 8192                      # 読めない所で先へ飛ぶ幅の上限(セクタ数。8192 = 16MB)
+FAST_FAIL_SEC = 0.3                  # これより早く「読めない」と返ってきたら、傷ではなく、ドライブがまだ準備できていないだけ、とみなす
+FAST_RETRIES = 6                     # そのとき、1秒おきに、この回数まで、同じ所を読みなおす
 MAP_SAVE_SEC = 30                    # 進みぐあいを、この秒数ごとに保存する
 UNTRIED, GOOD, BAD, LATER = 0, 1, 2, 3     # セクタの状態: まだ / 読めた / 読めなかった / 後まわし
 
@@ -306,15 +311,44 @@ def rescue(device, iso_path, retries=2, states=None, report=lambda phase, states
         out.seek(sector * SECTOR)
         out.write(data)
 
-    def try_read(sector, count):
+    failures = [0]
+    in_vain = [0]            # 待って読みなおしても、だめだった回数(続けて)。多いときは、待つのをやめる
+
+    def try_read(sector, count, patient=True):
+        """
+        読めたら True。patient のときは、「すぐに」読めないと返ってきた場合に、少し待って読みなおす。
+        傷のあるセクタは、ドライブが何秒も粘ってから「読めない」と返す。すぐ返ってくるのは、たいてい、直前の傷のせいで
+        ドライブがまだ立ちなおっていないだけ(回転を落としている・位置を合わせなおしている)。そこで先へ飛ぶと、
+        読めるはずの所まで、まとめて後まわしにしてしまう。
+        """
         reading(sector)                                  # いま、どこを読もうとしているか(ドライブが粘っているとき、画面に出す)
-        try:
-            data = device.read(sector, count)
-        except OSError:
-            return False
-        write(sector, data)
-        states[sector:sector + count] = bytes([GOOD]) * count
-        return True
+        # 待っても毎回だめなドライブ(読めないセクタを、いつも、すぐ「読めない」と返すもの)では、待つだけ時間のむだなので、やめる
+        patient = patient and in_vain[0] < 5
+        for attempt in range(FAST_RETRIES + 1 if patient else 1):
+            started = time.monotonic()
+            try:
+                data = device.read(sector, count)
+            except OSError as e:
+                took = time.monotonic() - started
+                failures[0] += 1
+                if failures[0] <= 12:                    # 手がかりになるので、最初のいくつかは、理由をログに残す
+                    log(f"読めませんでした: {sector * SECTOR // 1048576:,} MB の所({count} セクタ)・{took:.1f} 秒・"
+                        f"Windows のエラー {getattr(e, 'errno', None)}" + ("(すぐ返ってきたので、待って読みなおします)"
+                                                                      if patient and took < FAST_FAIL_SEC and attempt < FAST_RETRIES else ""))
+                if not patient or took >= FAST_FAIL_SEC or attempt >= FAST_RETRIES or should_stop():
+                    if patient and took < FAST_FAIL_SEC and attempt >= FAST_RETRIES:
+                        in_vain[0] += 1
+                    return False
+                for _ in range(10):                      # 1秒待つ(中止は、すぐ効くように)
+                    if should_stop():
+                        return False
+                    time.sleep(0.1)
+                continue
+            write(sector, data)
+            states[sector:sector + count] = bytes([GOOD]) * count
+            in_vain[0] = 0
+            return True
+        return False
 
     try:
         report("ISO の入れものを作っています(出力先によっては、少しかかります)", states)
@@ -342,6 +376,17 @@ def rescue(device, iso_path, retries=2, states=None, report=lambda phase, states
                 skip = min(SKIP_MAX, skip * 2)
             report("速く読んでいます", states)
             keep()
+        # ---- 1.5 後まわしにした所を、もう一度、かたまりで読む(飛びこえた中には、ふつうに読める所が多い。1セクタずつより、ずっと速い)
+        for start, count, value in runs_of(states):
+            if value != LATER or should_stop():
+                continue
+            position = start
+            while position < start + count and not should_stop():
+                size = min(BLOCK, start + count - position)
+                try_read(position, size)   # 読めなかったかたまりは、後まわしのまま。次の「細かく読む」で
+                position += size
+                report("後まわしにした所を、まとめて読みなおしています", states)
+                keep()
         # ---- 2. 細かく読む(後まわしにした所を、両端から1セクタずつ)
         for start, count, value in runs_of(states):
             if value != LATER or should_stop():
