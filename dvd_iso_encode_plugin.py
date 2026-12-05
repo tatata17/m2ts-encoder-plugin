@@ -10,9 +10,9 @@ VTS_01_1.VOB、VTS_01_2.VOB… をいっしょに選ぶと、つないで1本に
   1. ISO(または VIDEO_TS フォルダ)を足す … 中のタイトルが、長さ・チャプター数・音声・字幕つきで一覧に出ます。
      最初から、ぜんぶのタイトルにチェックが入ります(ほかのタイトルと同じ中身のものは、外しておきます)。
   2. 取り出すタイトルにチェックを入れ、映像の処理を選ぶ
-       ・エンコードする(しま消し)        … インターレースのしま模様を消して、本体で選んでいるエンコーダーでエンコード
+       ・エンコードする(ふつう)          … DVD の映像(インターレース)を、ふつうの映像に直して、本体で選んでいるエンコーダーでエンコード
        ・エンコードする(24コマに戻す)   … アニメ・映画向け。逆テレシネで、もとの 24 コマに戻してからエンコード
-                                           (NTSC の DVD だけ。PAL のときは、しま消しに切りかえて、そのことを出します)
+                                           (NTSC の DVD だけ。PAL のときは、「ふつう」に切りかえて、そのことを出します)
        ・無変換で mkv に入れる           … エンコードせず、映像と音声をそのまま mkv に移す(劣化なし・速い・大きいまま)。
                                            例外が2つ: LPCM の音声は、mkv に入れられる形(FLAC。劣化なし)に入れかえます。
                                            字幕は、DVD の色を付けるために、同じ形式のまま入れなおします
@@ -70,7 +70,7 @@ import threading
 import time
 
 PLUGIN_API_VERSION = 1
-PLUGIN_VERSION = "2026.12.04.3"
+PLUGIN_VERSION = "2026.12.05.1"
 
 MENU_LABEL = "DVD の ISO をエンコードする..."
 LOG_PREFIX = "[DVD] "
@@ -79,7 +79,7 @@ SECTOR = 2048
 _NO_WINDOW = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
 
 MODE_DEINT, MODE_IVTC, MODE_COPY = "deint", "ivtc", "copy"
-MODE_LABELS = ((MODE_DEINT, "エンコードする(しま消し)"), (MODE_IVTC, "エンコードする(24コマに戻す。アニメ・映画向け)"),
+MODE_LABELS = ((MODE_DEINT, "エンコードする(ふつう)"), (MODE_IVTC, "エンコードする(24コマに戻す。アニメ・映画向け)"),
                (MODE_COPY, "無変換で mkv に入れる(映像・音声はそのまま。大きいまま)"))
 DEFAULT_QP = 22                      # DVD は絵が小さいので、放送の録画より少し細かめ
 STALL_SECONDS = 180                  # ffmpeg が、この秒数 まったく進まなければ、止まったとみなして打ちきる
@@ -915,7 +915,7 @@ def encode_title(ffmpeg, ffprobe, title, dst, mode, encoder_args, to_aac=False, 
     audio += [(s, {"language": "und", "codec": s["codec"], "commentary": False})     # 目次に無い・番号が合わない音声も、落とさない
               for s in streams if s["type"] == "audio" and s["index"] not in matched]
     if mode == MODE_IVTC and not ivtc_usable(title):
-        log("この DVD は PAL(25コマ)なので、「24コマに戻す」は使えません。しま消しでエンコードします")
+        log("この DVD は PAL(25コマ)なので、「24コマに戻す」は使えません。「ふつう」でエンコードします")
     subs = [(by_id[x["id"]], x) for x in title["subs"] if by_id.get(x["id"], {}).get("type") == "subtitle"] \
         if container == "mkv" else []
     missing = len(title["subs"]) - len(subs) if container == "mkv" else 0
@@ -1582,7 +1582,7 @@ def _make_window_class(tk, ttk, messagebox, filedialog, simpledialog):
                                          status=lambda text, heading=heading: self._queue.put(("status", heading + " … " + text)),
                                          repair=getattr(self, "_repair", False))
                     update = {"state": "できました: " + os.path.basename(final)
-                              + ("(PAL なので、しま消しでエンコードしました)" if mode == MODE_IVTC and not ivtc_usable(title) else ""),
+                              + ("(PAL なので、「ふつう」でエンコードしました)" if mode == MODE_IVTC and not ivtc_usable(title) else ""),
                               "tag": "ok", "done": True}
                     if title.get("damaged"):             # 読めなかった所(0 で埋まった所)があった
                         update["state"] += "(読めなかった所があります。くわしくはログに)"

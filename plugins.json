@@ -52,9 +52,9 @@
     {
       "file": "dvd_iso_encode_plugin.py",
       "title": "DVD の ISO をエンコードする",
-      "version": "2026.12.04.3",
-      "sha256": "d8c514a216a54745ded775bc956e9346bac5fabaf468982cf900f5109bdbabd9",
-      "notes": "VOB のファイルを、じかに選べるようにしました(「VOB を選ぶ...」。VTS_01_1.VOB、VTS_01_2.VOB… をいっしょに選ぶと、つないで1本にします)"
+      "version": "2026.12.05.1",
+      "sha256": "2f727bb46b10899299162ccfa80a204985b257fdd1d0f232c7879298d84090f3",
+      "notes": "映像の処理の「しま消し」を、「ふつう」という名前に変えました(動きは同じです)"
     },
     {
       "file": "disc_rescue_plugin.py",
