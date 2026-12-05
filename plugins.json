@@ -24,9 +24,9 @@
     {
       "file": "audio_balance_fix_plugin.py",
       "title": "左右の音量差を直す",
-      "version": "2026.12.05.1",
-      "sha256": "f4dc71f34d65f56d464e2b137e4ce2a72c1321c0b73e9be3e85dacfcb78538bc",
-      "notes": "左右の差が大きい動画でも、そろうところまで上げるようにしました(上限を 24 dB から 40 dB に。これまでは、差が 24 dB をこえると、そろいきりませんでした)"
+      "version": "2026.12.05.2",
+      "sha256": "e026b0ae056788d93f8e6bbad05cfefc1dd77213c947473d915bfc6d98c1e3bd",
+      "notes": "大きいほうの音だけの、モノラルの音声も足せるようにしました(チェックを入れると、2本目に入ります。1本目は、今までどおり、左右をそろえたステレオです)"
     },
     {
       "file": "interleave_fix_plugin.py",

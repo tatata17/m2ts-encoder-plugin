@@ -13,7 +13,9 @@ m2ts-encoder のプラグイン: 左右の音量差を直す
        ・差がとても大きい(20 dB をこえる)ときは、小さいほうに、ほとんど音が入っていないことが多い。上げると雑音も
          いっしょに大きくなるので、結果を耳で確かめること
   3. リミッターをかけて、AAC(192 kbps)にする
-  4. できたファイルの音声: 1本目=左右をそろえた音声 / 2本目=元の音声(そのまま)
+  4. できたファイルの音声: 1本目=左右をそろえた音声(ステレオ)/ 2本目=元の音声(そのまま)
+     「モノラルの音声も足す」にチェックを入れると、1本目=左右をそろえた音声 / 2本目=大きいほうの音だけのモノラル / 3本目=元の音声。
+     小さいほうにほとんど音が入っていない録画は、上げると雑音も大きくなるので、雑音の無い音でも聞けるようにするためのもの
      元のファイルに音声が2本以上あるときは、1本目だけを直し、2本目から先はそのまま写します(1本も落としません)
 
 ・元のファイルは変更しません。同じフォルダに、新しいファイル(名前の後ろに「_左右補正」)を作ります。
@@ -36,7 +38,7 @@ import sys
 import threading
 
 PLUGIN_API_VERSION = 1
-PLUGIN_VERSION = "2026.12.05.1"
+PLUGIN_VERSION = "2026.12.05.2"
 
 MENU_LABEL = "左右の音量差を直す..."
 WINDOW_TITLE = "左右の音量差を直す"
@@ -57,6 +59,7 @@ REDO_DONE = False
 LOG_PREFIX = "[左右の音量差] "
 SKIP_PREFIXES = ("左右の差が", "音声が", "これ以上")
 SETTING_CHECK_ONLY = "plugin_balance_fix_check_only"
+SETTING_ADD_MONO = "plugin_balance_fix_add_mono"
 _NO_WINDOW = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
 
 MIN_DIFF_DB = 1.0        # 左右の平均の差がこれより小さければ、直さない
@@ -146,26 +149,37 @@ def output_path_for(path):
     return base + OUT_SUFFIX + ext
 
 
-def build_command(ffmpeg, src, dst, side, gain, audio_count=1, with_subs=True):
+def build_command(ffmpeg, src, dst, side, gain, audio_count=1, with_subs=True, add_mono=False):
     """
-    音声の1本目を直して、できたファイルの音声を「直した音声 / 元の1本目 / 元の2本目から先(そのまま)」の順に並べる。
+    音声の1本目を直して、できたファイルの音声を「直した音声 / (モノラル) / 元の1本目 / 元の2本目から先(そのまま)」の順に並べる。
     with_subs: 字幕も写す(入れ物が同じ mkv→mkv / mp4→mp4 のときだけ。ts などの字幕は、mp4 に入らない)
+    add_mono : 大きいほうのチャンネルだけを、モノラル(1チャンネル)の音声として、2本目に足す。
+               小さいほうは、上げると雑音も大きくなるので、雑音の無い音で聞きたいとき用
     """
-    fix = ("[L]volume={g}dB[NL];[NL][R]" if side == "L" else "[R]volume={g}dB[NR];[L][NR]").format(g=gain)
-    graph = ("[0:a:0]channelsplit=channel_layout=stereo[L][R];" + fix
-             + "join=inputs=2:channel_layout=stereo[bal];[bal]alimiter=limit=0.89:attack=5:release=50[afix]")
+    quiet, loud = ("L", "R") if side == "L" else ("R", "L")
+    graph = "[0:a:0]channelsplit=channel_layout=stereo[L][R];"
+    if add_mono:
+        graph += f"[{loud}]asplit=2[{loud}][MONO];"
+    graph += f"[{quiet}]volume={gain}dB[N{quiet}];" + ("[NL][R]" if side == "L" else "[L][NR]")
+    graph += "join=inputs=2:channel_layout=stereo[bal];[bal]alimiter=limit=0.89:attack=5:release=50[afix]"
     cmd = [ffmpeg, "-hide_banner", "-nostdin", "-y", "-loglevel", "error", "-nostats", "-progress", "pipe:1",
            "-fflags", "+discardcorrupt", "-i", src, "-filter_complex", graph,
            "-map", "0:v", "-map", "[afix]"]
+    if add_mono:
+        cmd += ["-map", "[MONO]"]
     for number in range(max(1, audio_count)):        # 元の音声は、1本も落とさない
         cmd += ["-map", f"0:a:{number}"]
     if with_subs and os.path.splitext(src)[1].lower() == os.path.splitext(dst)[1].lower():
         cmd += ["-map", "0:s?"]
+    first_original = 2 if add_mono else 1            # 元の1本目が、できたファイルの何本目になるか(0 から数えて)
     cmd += ["-c", "copy", "-c:a:0", "aac", "-b:a:0", "192k",
-            "-metadata:s:a:0", "language=jpn", "-metadata:s:a:1", "language=jpn",
-            "-metadata:s:a:0", "title=左右をそろえた音声", "-metadata:s:a:1", "title=元の音声",
+            "-metadata:s:a:0", "language=jpn", "-metadata:s:a:0", "title=左右をそろえた音声",
+            "-metadata:s:a:%d" % first_original, "language=jpn", "-metadata:s:a:%d" % first_original, "title=元の音声",
             "-disposition:a:0", "default"]
-    for number in range(1, max(1, audio_count) + 1):
+    if add_mono:
+        cmd += ["-c:a:1", "aac", "-b:a:1", "128k", "-ac:a:1", "1", "-metadata:s:a:1", "language=jpn",
+                "-metadata:s:a:1", f"title=モノラル({'右' if loud == 'R' else '左'}の音だけ)"]
+    for number in range(1, max(1, audio_count) + first_original):
         cmd += [f"-disposition:a:{number}", "0"]
     if dst.lower().endswith(".mp4"):
         cmd += ["-movflags", "+faststart"]
@@ -185,6 +199,7 @@ def process_file(path, tools, options, app_module=None, log=lambda s: None, prog
     if audio[0].get("channels") != 2:
         raise ToolError(f"音声が {audio[0].get('channels')} チャンネルです(直せるのは、ステレオ=2チャンネルの音声です)")
     check_only = bool(options.get("check_only"))
+    add_mono = bool(options.get("add_mono"))
     share = 1.0 if check_only else 0.4            # 進みぐあい: 測る 40% → 作る 60%
     left, right = measure(tools["ffmpeg"], path, info["duration"], lambda f: progress(f * share), should_stop, on_process)
     side, gain, reason = decide_gain(left, right)
@@ -206,12 +221,14 @@ def process_file(path, tools, options, app_module=None, log=lambda s: None, prog
     base, ext = os.path.splitext(target)
     tmp = base + TEMP_MARK.rstrip(".") + ext
     notes = []
+    if add_mono:
+        notes.append(f"2本目に、{'右' if side == 'L' else '左'}の音だけのモノラルを足しました")
     if len(audio) > 1:
         notes.append(f"音声 {len(audio)} 本のうち、1本目を直しました(2本目から先は、そのまま)")
     try:
         same_container = os.path.splitext(path)[1].lower() == os.path.splitext(tmp)[1].lower()
         for with_subs in ((True, False) if same_container else (False,)):
-            cmd = build_command(tools["ffmpeg"], path, tmp, side, gain, len(audio), with_subs)
+            cmd = build_command(tools["ffmpeg"], path, tmp, side, gain, len(audio), with_subs, add_mono)
             log("実行: " + subprocess.list2cmdline(cmd))
             try:
                 run_ffmpeg(cmd, info["duration"], lambda f: progress(share + f * (1 - share)), should_stop, on_process)
@@ -223,7 +240,7 @@ def process_file(path, tools, options, app_module=None, log=lambda s: None, prog
                 log("字幕を写せなかった可能性があるので、字幕なしでやりなおします")
                 notes.append("字幕は入れられませんでした")
         out = probe(tools["ffprobe"], tmp)
-        if len([s for s in out["streams"] if s.get("codec_type") == "audio"]) != len(audio) + 1:
+        if len([s for s in out["streams"] if s.get("codec_type") == "audio"]) != len(audio) + (2 if add_mono else 1):
             raise ToolError("できたファイルの音声の本数が、合っていません")
         if info["duration"] > 0 and abs(out["duration"] - info["duration"]) > max(2.0, info["duration"] * 0.01):
             raise ToolError("できたファイルの長さが、元と違います")
@@ -244,7 +261,10 @@ def process_file(path, tools, options, app_module=None, log=lambda s: None, prog
 def build_options(frame, tk, ttk, host):
     check_only = tk.BooleanVar(value=bool(host.settings.get(SETTING_CHECK_ONLY, False)))
     ttk.Checkbutton(frame, text="調べるだけ(音量を測って結果を出す。ファイルは作らない)", variable=check_only).pack(side=tk.LEFT)
-    return {"check_only": check_only}
+    add_mono = tk.BooleanVar(value=bool(host.settings.get(SETTING_ADD_MONO, False)))
+    ttk.Checkbutton(frame, text="大きいほうの音だけの、モノラルの音声も足す(2本目に入ります。上げた側の雑音が気になるとき用)",
+                    variable=add_mono).pack(side=tk.LEFT, padx=(18, 0))
+    return {"check_only": check_only, "add_mono": add_mono}
 
 
 def build_extra_buttons(frame, tk, ttk, window):
@@ -253,6 +273,7 @@ def build_extra_buttons(frame, tk, ttk, window):
 
 def save_options(host, options):
     host.settings[SETTING_CHECK_ONLY] = bool(options.get("check_only"))
+    host.settings[SETTING_ADD_MONO] = bool(options.get("add_mono"))
     try:
         host.save_settings()
     except Exception:  # noqa: BLE001
