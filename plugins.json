@@ -69,6 +69,13 @@
       "version": "2026.12.04.1",
       "sha256": "4c24791ecadad1aaed253cd4265eb9a67a8a509cd428d068420deebc7c97ec85",
       "notes": "新しいプラグイン: 編集ソフトで開けない・mp4 にできない動画を、ふつうに扱えるファイルに作りなおします"
+    },
+    {
+      "file": "remote_control_plugin.py",
+      "title": "スマホから操作する",
+      "version": "2026.12.06.1",
+      "sha256": "3b1246ad7765d9766f7b20288c35a30796170ba4f850622b31d94fb16b88da90",
+      "notes": "最初の版です"
     }
   ]
 }
