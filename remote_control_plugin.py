@@ -12,6 +12,7 @@ m2ts-encoder のプラグイン: スマホから操作する(Tailscale)
   ・PC とスマホの両方に Tailscale を入れて、同じアカウントでつないでおきます。
   ・このプラグインは、Tailscale のアドレス(100.x.x.x)でだけ、待ち受けます。家の中の LAN やインターネットからは、つながりません。
     Tailscale のアドレスが見つからないときは、待ち受けを始めません。
+  ・スマホのアプリで、この画面に出る QR コードを読み取ると、アドレスと合言葉が入ります(手で入れることもできます)。
   ・つなぐには、この画面に出る「合言葉」が要ります。合言葉を知らない相手の操作は、受けません(まちがいが続いた相手は、しばらく断ります)。
 
 できないようにしてあること:
@@ -45,7 +46,7 @@ import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 PLUGIN_API_VERSION = 1
-PLUGIN_VERSION = "2026.12.07.1"
+PLUGIN_VERSION = "2026.12.07.2"
 
 MENU_LABEL = "スマホから操作する..."
 LOG_PREFIX = "[スマホから操作] "
@@ -59,6 +60,7 @@ MAX_FAILURES, LOCK_SECONDS = 8, 300                   # 合言葉をこの回数
 LOG_KEEP = 3000                                       # 控えておくログの行数
 MAX_BODY = 1024 * 1024
 UI_TIMEOUT = 15.0
+QR_PIXELS = 236                                       # 画面に出す QR コードの大きさ(余白こみ)
 _NO_WINDOW = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
 
 
@@ -146,6 +148,242 @@ def tailscale_addresses():
         except OSError:
             pass
     return addresses, name
+
+
+# ----------------------------------------------------------------------
+# QR コード(スマホのアプリに、アドレスと合言葉を読み取らせるため)
+# ----------------------------------------------------------------------
+# 外のライブラリを使わずに作る。8ビットのデータ、誤り訂正は M、大きさは 1〜10 型(足りる中で、いちばん小さい型)。
+_QR_ECC_PER_BLOCK = (10, 16, 26, 18, 24, 16, 18, 22, 22, 26)        # 1〜10 型の、ブロックごとの誤り訂正の語の数(M)
+_QR_BLOCKS = (1, 1, 1, 2, 2, 4, 4, 4, 5, 5)                        # 1〜10 型の、ブロックの数(M)
+
+
+def _qr_total_codewords(version):
+    bits = (16 * version + 128) * version + 64
+    if version >= 2:
+        align = version // 7 + 2
+        bits -= (25 * align - 10) * align - 55
+        if version >= 7:
+            bits -= 36
+    return bits // 8
+
+
+def _qr_data_capacity(version):
+    """version 型に入る、データの語の数"""
+    return _qr_total_codewords(version) - _QR_ECC_PER_BLOCK[version - 1] * _QR_BLOCKS[version - 1]
+
+
+def _gf_multiply(x, y):
+    z = 0
+    for i in range(7, -1, -1):
+        z = (z << 1) ^ ((z >> 7) * 0x11D)
+        z ^= ((y >> i) & 1) * x
+    return z
+
+
+def _rs_divisor(degree):
+    result = [0] * (degree - 1) + [1]
+    root = 1
+    for _ in range(degree):
+        for j in range(degree):
+            result[j] = _gf_multiply(result[j], root)
+            if j + 1 < degree:
+                result[j] ^= result[j + 1]
+        root = _gf_multiply(root, 0x02)
+    return result
+
+
+def _rs_remainder(data, divisor):
+    result = [0] * len(divisor)
+    for byte in data:
+        factor = byte ^ result.pop(0)
+        result.append(0)
+        for i, coefficient in enumerate(divisor):
+            result[i] ^= _gf_multiply(coefficient, factor)
+    return result
+
+
+def _qr_codewords(data, version):
+    """データ(bytes)を、誤り訂正を付けて並べかえた、語の列にする"""
+    capacity = _qr_data_capacity(version)
+    bits = [0, 1, 0, 0]                                               # 8ビットのデータ、のしるし
+    count_bits = 8 if version <= 9 else 16
+    bits += [(len(data) >> i) & 1 for i in range(count_bits - 1, -1, -1)]
+    for byte in data:
+        bits += [(byte >> i) & 1 for i in range(7, -1, -1)]
+    bits += [0] * min(4, capacity * 8 - len(bits))
+    bits += [0] * (-len(bits) % 8)
+    words = [int("".join(map(str, bits[i:i + 8])), 2) for i in range(0, len(bits), 8)]
+    pad = 0xEC
+    while len(words) < capacity:
+        words.append(pad)
+        pad ^= 0xEC ^ 0x11
+    blocks, ecc_len = _QR_BLOCKS[version - 1], _QR_ECC_PER_BLOCK[version - 1]
+    total = _qr_total_codewords(version)
+    short_blocks = blocks - total % blocks
+    short_len = total // blocks - ecc_len
+    divisor = _rs_divisor(ecc_len)
+    data_blocks, ecc_blocks, position = [], [], 0
+    for i in range(blocks):
+        size = short_len + (0 if i < short_blocks else 1)
+        block = words[position:position + size]
+        position += size
+        data_blocks.append(block)
+        ecc_blocks.append(_rs_remainder(block, divisor))
+    result = []
+    for i in range(short_len + 1):
+        for block in data_blocks:
+            if i < len(block):
+                result.append(block[i])
+    for i in range(ecc_len):
+        for block in ecc_blocks:
+            result.append(block[i])
+    return result
+
+
+def _qr_alignment_positions(version):
+    if version == 1:
+        return []
+    count = version // 7 + 2
+    step = (version * 4 + count * 2 + 1) // (count * 2 - 2) * 2
+    size = version * 4 + 17
+    return [6] + sorted(size - 7 - i * step for i in range(count - 1))
+
+
+_QR_MASKS = (
+    lambda x, y: (x + y) % 2 == 0, lambda x, y: y % 2 == 0, lambda x, y: x % 3 == 0, lambda x, y: (x + y) % 3 == 0,
+    lambda x, y: (x // 3 + y // 2) % 2 == 0, lambda x, y: x * y % 2 + x * y % 3 == 0,
+    lambda x, y: (x * y % 2 + x * y % 3) % 2 == 0, lambda x, y: ((x + y) % 2 + x * y % 3) % 2 == 0,
+)
+
+
+def _qr_penalty(modules):
+    """模様のかたより(読み取りにくさ)の点。小さいほど良い"""
+    size, score = len(modules), 0
+    lines = [row for row in modules] + [[modules[y][x] for y in range(size)] for x in range(size)]
+    for line in lines:
+        run, previous = 0, None
+        for value in line:
+            if value == previous:
+                run += 1
+                if run == 5:
+                    score += 3
+                elif run > 5:
+                    score += 1
+            else:
+                run, previous = 1, value
+        text = "".join("1" if v else "0" for v in line)
+        score += 40 * (text.count("10111010000") + text.count("00001011101"))
+    for y in range(size - 1):
+        for x in range(size - 1):
+            if modules[y][x] == modules[y][x + 1] == modules[y + 1][x] == modules[y + 1][x + 1]:
+                score += 3
+    dark = sum(sum(1 for v in row if v) for row in modules)
+    score += 10 * (abs(dark * 20 - size * size * 10) // (size * size))
+    return score
+
+
+def make_qr(text):
+    """
+    text の QR コードを作る。戻り値: 正方形の一覧(True = 黒)。まわりの余白は、入っていない。
+    長すぎて 10 型に入らないときは、ValueError。
+    """
+    data = text.encode("utf-8")
+    version = next((v for v in range(1, 11) if len(data) + (2 if v <= 9 else 3) <= _qr_data_capacity(v)), None)
+    if version is None:
+        raise ValueError("QR コードにするには、長すぎます")
+    size = version * 4 + 17
+    modules = [[False] * size for _ in range(size)]
+    fixed = [[False] * size for _ in range(size)]                     # 決まった模様の場所(データを置かない)
+
+    def put(x, y, dark):
+        modules[y][x], fixed[y][x] = dark, True
+
+    for i in range(size):                                             # タイミング(点線)
+        put(6, i, i % 2 == 0)
+        put(i, 6, i % 2 == 0)
+    for cx, cy in ((3, 3), (size - 4, 3), (3, size - 4)):             # 位置の目印(3つの角)と、そのまわりの白
+        for dy in range(-4, 5):
+            for dx in range(-4, 5):
+                x, y = cx + dx, cy + dy
+                if 0 <= x < size and 0 <= y < size:
+                    distance = max(abs(dx), abs(dy))
+                    put(x, y, distance not in (2, 4))
+    positions = _qr_alignment_positions(version)
+    for cy in positions:                                              # 位置合わせの小さい目印
+        for cx in positions:
+            if (cx, cy) in ((6, 6), (6, size - 7), (size - 7, 6)):
+                continue
+            for dy in range(-2, 3):
+                for dx in range(-2, 3):
+                    put(cx + dx, cy + dy, max(abs(dx), abs(dy)) != 1)
+
+    def put_format(mask):
+        value = mask                                                  # 誤り訂正 M(00)と、マスクの番号
+        rem = value
+        for _ in range(10):
+            rem = (rem << 1) ^ ((rem >> 9) * 0x537)
+        bits = ((value << 10) | rem) ^ 0x5412
+        bit = lambda i: (bits >> i) & 1 != 0
+        for i in range(6):
+            put(8, i, bit(i))
+        put(8, 7, bit(6))
+        put(8, 8, bit(7))
+        put(7, 8, bit(8))
+        for i in range(9, 15):
+            put(14 - i, 8, bit(i))
+        for i in range(8):
+            put(size - 1 - i, 8, bit(i))
+        for i in range(8, 15):
+            put(8, size - 15 + i, bit(i))
+        put(8, size - 8, True)
+
+    put_format(0)                                                     # まず場所を取る(中身は、あとで入れなおす)
+    if version >= 7:                                                  # 型の番号
+        rem = version
+        for _ in range(12):
+            rem = (rem << 1) ^ ((rem >> 11) * 0x1F25)
+        bits = (version << 12) | rem
+        for i in range(18):
+            dark = (bits >> i) & 1 != 0
+            a, b = size - 11 + i % 3, i // 3
+            put(a, b, dark)
+            put(b, a, dark)
+
+    codewords = _qr_codewords(data, version)                          # データを、右下から、2列ずつ、上下に折り返して置く
+    stream = [(byte >> i) & 1 != 0 for byte in codewords for i in range(7, -1, -1)]
+    index, right = 0, size - 1
+    while right >= 1:
+        if right == 6:
+            right = 5
+        for vertical in range(size):
+            for j in range(2):
+                x = right - j
+                upward = ((right + 1) & 2) == 0
+                y = size - 1 - vertical if upward else vertical
+                if not fixed[y][x] and index < len(stream):
+                    modules[y][x] = stream[index]
+                    index += 1
+        right -= 2
+
+    best, best_score = None, None
+    for mask, rule in enumerate(_QR_MASKS):                           # いちばん読み取りやすい模様(マスク)を選ぶ
+        trial = [[modules[y][x] != (rule(x, y) and not fixed[y][x]) for x in range(size)] for y in range(size)]
+        saved = modules
+        modules = trial
+        put_format(mask)
+        modules = saved
+        score = _qr_penalty(trial)
+        if best_score is None or score < best_score:
+            best, best_score = trial, score
+    return best
+
+LINK_SCHEME = "m2tsremote"
+
+
+def connect_link(address, code):
+    """スマホのアプリが読み取る、つなぎ先(アドレスと合言葉)を1つにまとめた文字"""
+    return f"{LINK_SCHEME}://connect?" + urllib.parse.urlencode({"a": address, "c": code})
 
 
 # ----------------------------------------------------------------------
@@ -685,8 +923,8 @@ def _make_window_class(tk, ttk, messagebox):
             super().__init__(host.app)
             self.host, self.service = host, service
             self.title("スマホから操作する")
-            self.geometry("820x520")
-            self.minsize(680, 420)
+            self.geometry("900x560")
+            self.minsize(760, 460)
             self._closed = False
 
             pad = ttk.Frame(self, padding=12)
@@ -700,15 +938,22 @@ def _make_window_class(tk, ttk, messagebox):
             ttk.Checkbutton(pad, text="スマホからの操作を受ける(アプリを起動している間、待ち受けます)", variable=self.enabled_var,
                             command=self._toggle).pack(anchor="w", pady=(12, 4))
 
-            box = ttk.LabelFrame(pad, text="スマホのアプリに入れるもの", padding=10)
-            box.pack(fill=tk.X, pady=(6, 0))
+            row = ttk.Frame(pad)
+            row.pack(fill=tk.X, pady=(6, 0))
+            qr_box = ttk.LabelFrame(row, text="QR コード", padding=6)
+            qr_box.pack(side=tk.RIGHT, anchor="n", padx=(10, 0))
+            self.qr_canvas = tk.Canvas(qr_box, width=QR_PIXELS, height=QR_PIXELS, background="#ffffff", highlightthickness=0)
+            self.qr_canvas.pack()
+            ttk.Label(qr_box, text="アプリの「QR コードを読み取る」で", justify="center").pack()
+            box = ttk.LabelFrame(row, text="スマホのアプリに入れるもの(QR コードを使わないとき)", padding=10)
+            box.pack(side=tk.LEFT, fill=tk.X, expand=True, anchor="n")
             self.address_var, self.code_var = tk.StringVar(), tk.StringVar()
             for row, (label, var) in enumerate((("PC のアドレス", self.address_var), ("合言葉", self.code_var))):
                 ttk.Label(box, text=label + ":").grid(row=row, column=0, sticky="w", pady=3)
-                entry = ttk.Entry(box, textvariable=var, state="readonly", width=64, font=("Consolas", 12))
+                entry = ttk.Entry(box, textvariable=var, state="readonly", width=40, font=("Consolas", 12))
                 entry.grid(row=row, column=1, sticky="we", padx=(8, 0), pady=3)
             box.columnconfigure(1, weight=1)
-            ttk.Button(box, text="合言葉を作りなおす", command=self._renew).grid(row=1, column=2, padx=(8, 0))
+            ttk.Button(box, text="合言葉を作りなおす", command=self._renew).grid(row=2, column=1, sticky="w", padx=(8, 0), pady=(6, 0))
 
             line = ttk.Frame(pad)
             line.pack(fill=tk.X, pady=(10, 0))
@@ -776,7 +1021,7 @@ def _make_window_class(tk, ttk, messagebox):
                 if not service.enabled():
                     status, address = "いまは、待ち受けていません(チェックを入れると、始めます)。", ""
                 elif addresses:
-                    status = "待ち受けています。スマホのアプリに、下のアドレスと合言葉を入れてください。"
+                    status = "待ち受けています。スマホのアプリで、QR コードを読み取ってください(アドレスと合言葉を、手で入れることもできます)。"
                     address = " または ".join([f"{a}:{port}" for a in addresses] + ([f"{service.name}:{port}"] if service.name else []))
                 else:
                     status, address = service.problem or "待ち受けを始めています...", ""
@@ -786,6 +1031,7 @@ def _make_window_class(tk, ttk, messagebox):
                     self.status_var.set(status)
                     self.address_var.set(address)
                     self.code_var.set(show_code(shown[2]) if shown[2] else "")
+                    self._draw_qr(connect_link(f"{addresses[0]}:{port}", shown[2]) if addresses and shown[2] else "")
                     self.notes.delete(0, tk.END)
                     for text in reversed(shown[3]):
                         self.notes.insert(tk.END, text)
@@ -797,6 +1043,32 @@ def _make_window_class(tk, ttk, messagebox):
                         self.after(700, self._refresh)
                     except Exception:  # noqa: BLE001
                         pass
+
+        def _draw_qr(self, text):
+            """QR コードを描く(待ち受けていないときは、消す)。まわりに、読み取りに要る白い余白を取る"""
+            canvas = self.qr_canvas
+            canvas.delete("all")
+            if not text:
+                canvas.create_text(QR_PIXELS // 2, QR_PIXELS // 2, text="待ち受けを始めると\nここに出ます", fill="#888888", justify="center")
+                return
+            try:
+                modules = make_qr(text)
+            except ValueError:
+                canvas.create_text(QR_PIXELS // 2, QR_PIXELS // 2, text="QR コードにできません\n(手で入れてください)", fill="#888888", justify="center")
+                return
+            cell = max(2, QR_PIXELS // (len(modules) + 8))            # 余白は、左右に4こ分ずつ
+            offset = (QR_PIXELS - cell * len(modules)) // 2
+            for y, line in enumerate(modules):
+                x = 0
+                while x < len(line):                                  # 横に続く黒を、1つの四角にまとめて描く
+                    if line[x]:
+                        end = x
+                        while end + 1 < len(line) and line[end + 1]:
+                            end += 1
+                        canvas.create_rectangle(offset + x * cell, offset + y * cell, offset + (end + 1) * cell, offset + (y + 1) * cell,
+                                                fill="#000000", width=0)
+                        x = end
+                    x += 1
 
         def _close(self):
             self._closed = True
