@@ -45,7 +45,7 @@ import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 PLUGIN_API_VERSION = 1
-PLUGIN_VERSION = "2026.12.06.1"
+PLUGIN_VERSION = "2026.12.07.1"
 
 MENU_LABEL = "スマホから操作する..."
 LOG_PREFIX = "[スマホから操作] "
@@ -224,6 +224,8 @@ class Bridge:
         self.last_result = None           # 最後に終わったエンコードの結果(スマホの通知に使う)
         self.result_serial = 0
         self._summary_original = None
+        self.active = True
+        self._log_wrapper = self._log_original = None
         self._wrap_log()
 
     # ---- ログの控え
@@ -234,13 +236,25 @@ class Bridge:
 
         def append(line):
             try:
-                with self.lock:
-                    self.log_seq += 1
-                    self.log_lines.append((self.log_seq, str(line)))
+                if self.active:
+                    with self.lock:
+                        self.log_seq += 1
+                        self.log_lines.append((self.log_seq, str(line)))
             except Exception:  # noqa: BLE001
                 pass
             return original(line)
+        self._log_wrapper, self._log_original = append, original
         self.app._append_log = append
+
+    def close(self):
+        """プラグインを外すとき: 本体に足したものを、元に戻す"""
+        self.active = False
+        self._restore_summary()
+        try:
+            if getattr(self.app, "_append_log", None) is self._log_wrapper:
+                self.app._append_log = self._log_original
+        except Exception:  # noqa: BLE001
+            pass
 
     def log_after(self, after):
         with self.lock:
@@ -539,6 +553,7 @@ class Service:
         self.problem = ""                 # 待ち受けられない理由(画面に出す)
         self.notes = collections.deque(maxlen=60)       # 最近のできごと(画面に出す)
         self.last_try = 0.0
+        self.closed = False               # プラグインが外された
         self.lock = threading.Lock()
 
     # ---- 設定
@@ -577,6 +592,8 @@ class Service:
         with self.lock:
             if self.servers:
                 return True
+            if self.closed:
+                return False                     # プラグインが外された(あとから始めない)
             self.last_try = time.time()
             addresses, self.name = tailscale_addresses()
             if not addresses:
@@ -601,9 +618,10 @@ class Service:
             self.host.log(f"{LOG_PREFIX}待ち受けを始めました({', '.join(self.addresses())} ポート {port})")
             return True
 
-    def stop(self):
+    def stop(self, for_good=False):
         with self.lock:
             servers, self.servers = self.servers, []
+            self.closed = self.closed or for_good
         for _address, server in servers:
             try:
                 server.shutdown()
@@ -616,7 +634,7 @@ class Service:
 
     def tick(self):
         """画面のスレッドで、くり返し呼ぶ: オンなのに待ち受けていなければ、ときどき、もう一度ためす"""
-        if self.enabled() and not self.servers and time.time() - self.last_try > 30:
+        if self.enabled() and not self.closed and not self.servers and time.time() - self.last_try > 30:
             threading.Thread(target=self.start, daemon=True).start()
             self.last_try = time.time()
 
@@ -800,9 +818,11 @@ def register(host):
     bridge = Bridge(host, app_module)
     service = Service(host, bridge)
     window_class = _make_window_class(tk, ttk, messagebox)
-    state = {"window": None}
+    state = {"window": None, "stopped": False}
 
     def pump():
+        if state["stopped"]:
+            return                               # プラグインが外された
         try:
             bridge.pump()
             service.tick()
@@ -823,7 +843,26 @@ def register(host):
             pass
         state["window"] = window_class(host, service)
 
+    def stop():
+        state["stopped"] = True
+        service.stop(for_good=True)
+        bridge.close()
+
+    _ACTIVE["stop"] = stop
     host.add_tool_menu_item(MENU_LABEL, open_window)
     app.after(120, pump)
     if service.enabled():
         threading.Thread(target=service.start, daemon=True).start()
+
+
+_ACTIVE = {"stop": None}
+
+
+def unregister(host):
+    """
+    本体が、このプラグインを外すとき(アプリを起動しなおさずに、新しい版へ入れかえるとき)に呼ぶ。
+    待ち受けを止めて、本体に足したもの(ログの控え)を元に戻す。これをしないと、前の版の待ち受けが残って、新しい版がポートを使えない。
+    """
+    stop, _ACTIVE["stop"] = _ACTIVE["stop"], None
+    if stop is not None:
+        stop()
