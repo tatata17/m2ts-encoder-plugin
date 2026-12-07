@@ -25,11 +25,23 @@ app._refresh_row_values() / app._begin_encoding() / app.request_stop()(エンコ
 find_rplsinfo(スキャンの前に、rplsinfo があるか確かめる)。
 本体の更新のあとで動かなくなったら、まずここを疑ってください。
 
+「録画便 PC受信」のタブ:
+  ・別のアプリ「録画便」(レコーダーの録画をスマホで受け取って PC へ届けるアプリ)の、PC 側の受け口を、この画面のタブで動かせます。
+  ・受け口のソフト本体は、このプラグインには入っていません。タブの「入れる」を押すと、録画便の公開ページ(GitHub の
+    tatata17/Rokuga-Bin)から取ってきて、プラグインフォルダの中の rokuga_bin フォルダに置きます。入れたあとは、タブの中の
+    「アップデートを確認」で新しくできます(このプラグインを出しなおさなくても、録画便の側だけ新しくなります)。
+  ・すでに単体で使っている場合は、そのフォルダを選べば、合言葉や保存先をそのまま使えます(単体のほうは閉じてください。同じポートは、
+    どちらか片方しか使えません)。
+  ・待ち受けは、このプラグインの待ち受けとは別のポート・別の合言葉です(スマホのアプリも別々なので)。
+
 使い方: 「ツール」→「プラグインを更新...」から入れるか、プラグインフォルダにこのファイルを置いて、アプリを起動しなおします。
         「ツール」→「プラグイン」→「スマホから操作する...」を開いて、「スマホからの操作を受ける」にチェックを入れます。
 """
 import collections
 import hmac
+import importlib.machinery
+import importlib.util
+import io
 import ipaddress
 import json
 import os
@@ -43,10 +55,12 @@ import sys
 import threading
 import time
 import urllib.parse
+import urllib.request
+import zipfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 PLUGIN_API_VERSION = 1
-PLUGIN_VERSION = "2026.12.07.2"
+PLUGIN_VERSION = "2026.12.07.3"
 
 MENU_LABEL = "スマホから操作する..."
 LOG_PREFIX = "[スマホから操作] "
@@ -62,6 +76,15 @@ MAX_BODY = 1024 * 1024
 UI_TIMEOUT = 15.0
 QR_PIXELS = 236                                       # 画面に出す QR コードの大きさ(余白こみ)
 _NO_WINDOW = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
+
+# 「録画便 PC受信」のタブで使う、録画便の PC 側ソフトの置き場所と、取ってくる先
+ROKUGA_RELEASE_API = "https://api.github.com/repos/tatata17/Rokuga-Bin/releases/latest"
+ROKUGA_ASSET = "Rokuga-Bin-PC.zip"
+ROKUGA_MAIN = "diga_pc_receiver.pyw"
+ROKUGA_FILES = (ROKUGA_MAIN, "rokuga_core.py", "README.md", "requirements.txt")   # zip から取り出すのは、この名前のファイルだけ
+ROKUGA_FOLDER = "rokuga_bin"                                                    # プラグインフォルダの中に作る、置き場所
+ROKUGA_MODULE = "m2ts_remote_rokuga_receiver"
+ROKUGA_MAX_BYTES = 20 * 1024 * 1024
 
 
 class ApiError(Exception):
@@ -915,20 +938,209 @@ class Service:
 # ----------------------------------------------------------------------
 # 画面
 # ----------------------------------------------------------------------
+class RokugaError(Exception):
+    """録画便の PC 側ソフトを、入れられなかった・読みこめなかった理由"""
+
+
+def rokuga_download(folder, fetch=None):
+    """
+    録画便の公開ページから PC 側のソフトを取ってきて、folder に置く。戻り値は、公開ページの版の名前(例: "v0.6.5")。
+    置く前に、zip として読めること・本体が入っていること・Python として読めることを確かめる。だめなら、何も書きかえない。
+    取り出すのは、決まった名前のファイルだけ(zip の中のフォルダの指定は捨てるので、folder の外には書かない)。設定や鍵には触らない。
+    """
+    def default_fetch(url, limit, accept):
+        request = urllib.request.Request(url, headers={"User-Agent": "m2ts-encoder-plugin", "Accept": accept})
+        with urllib.request.urlopen(request, timeout=30) as response:
+            data = response.read(limit + 1)
+        if len(data) > limit:
+            raise RokugaError("取ってきたファイルが大きすぎます")
+        return data
+
+    fetch = fetch or default_fetch
+    try:
+        release = json.loads(fetch(ROKUGA_RELEASE_API, 2 * 1024 * 1024, "application/vnd.github+json").decode("utf-8"))
+    except RokugaError:
+        raise
+    except Exception as e:  # noqa: BLE001
+        raise RokugaError(f"録画便の公開ページを見られませんでした({type(e).__name__})。インターネットにつながっているか、確かめてください") from None
+    url = next((str(a.get("browser_download_url") or "") for a in release.get("assets") or [] if a.get("name") == ROKUGA_ASSET), "")
+    if not url:
+        raise RokugaError("録画便の公開ページに、PC 用のファイルが見つかりませんでした")
+    try:
+        archive = zipfile.ZipFile(io.BytesIO(fetch(url, ROKUGA_MAX_BYTES, "application/octet-stream")))
+    except RokugaError:
+        raise
+    except zipfile.BadZipFile:
+        raise RokugaError("取ってきたファイルが、こわれています") from None
+    except Exception as e:  # noqa: BLE001
+        raise RokugaError(f"PC 用のファイルを取ってこられませんでした({type(e).__name__})") from None
+    contents = {}
+    for member in archive.infolist():
+        name = member.filename.replace("\\", "/").rsplit("/", 1)[-1]
+        if member.is_dir() or name not in ROKUGA_FILES or name in contents:
+            continue
+        if member.file_size > 5 * 1024 * 1024:
+            raise RokugaError("取ってきたファイルの大きさが、不自然です")
+        contents[name] = archive.read(member)
+    if ROKUGA_MAIN not in contents:
+        raise RokugaError("取ってきたファイルに、本体が入っていません")
+    for name in (ROKUGA_MAIN, "rokuga_core.py"):
+        if name in contents:
+            try:
+                compile(contents[name].decode("utf-8"), name, "exec")
+            except (UnicodeDecodeError, SyntaxError, ValueError):
+                raise RokugaError(f"取ってきたファイル({name})を、読みこめません") from None
+    if "def build_panel" not in contents[ROKUGA_MAIN].decode("utf-8"):
+        raise RokugaError("公開中の録画便が古く、この画面に組みこめません(0.6.5 から、組みこめます)")
+    os.makedirs(folder, exist_ok=True)
+    for name, data in contents.items():                 # まず全部を仮の名前で書き、そろってから入れかえる
+        with open(os.path.join(folder, name + ".new"), "wb") as f:
+            f.write(data)
+    for name in contents:
+        os.replace(os.path.join(folder, name + ".new"), os.path.join(folder, name))
+    return str(release.get("tag_name") or "")
+
+
+class Rokuga:
+    """録画便の PC 側ソフト(受け口)を、このプラグインの中で動かす係。画面を開いていなくても、待ち受けは続ける"""
+
+    def __init__(self, host):
+        self.host = host
+        self.module = None          # 読みこんだ、録画便の PC 側ソフト
+        self.runtime = None         # 動いている待ち受け(止めている間は None)
+        self.problem = ""           # 動かせない理由(画面に出す)
+        self.busy = ""              # いま裏でやっていること(画面に出す。無ければ空)
+        self.serial = 0             # 状態が変わるたびに増える(画面が、作りなおす合図に使う)
+        self._lock = threading.Lock()
+
+    def _changed(self):
+        self.serial += 1
+
+    def enabled(self):
+        return self.host.settings.get(SETTINGS_PREFIX + "rokuga_enabled", "0") == "1"
+
+    def set_enabled(self, on):
+        self.host.settings[SETTINGS_PREFIX + "rokuga_enabled"] = "1" if on else "0"
+        self.host.save_settings()
+
+    def home(self):
+        chosen = str(self.host.settings.get(SETTINGS_PREFIX + "rokuga_home", "") or "")
+        return chosen or os.path.join(os.path.dirname(os.path.abspath(__file__)), ROKUGA_FOLDER)
+
+    def set_home(self, folder):
+        self.host.settings[SETTINGS_PREFIX + "rokuga_home"] = folder
+        self.host.save_settings()
+
+    def installed(self):
+        return os.path.isfile(os.path.join(self.home(), ROKUGA_MAIN))
+
+    def version(self):
+        return str(getattr(self.module, "APP_VERSION", "")) if self.module is not None else ""
+
+    def _load(self):
+        """置いてある PC 側ソフトを読みこむ(読みこみずみなら、何もしない)"""
+        if self.module is not None:
+            return
+        path = os.path.join(self.home(), ROKUGA_MAIN)
+        if not os.path.isfile(path):
+            raise RokugaError("録画便の PC 側ソフトが、まだ入っていません")
+        sys.modules.pop(ROKUGA_MODULE, None)
+        try:
+            loader = importlib.machinery.SourceFileLoader(ROKUGA_MODULE, path)
+            spec = importlib.util.spec_from_loader(ROKUGA_MODULE, loader)
+            module = importlib.util.module_from_spec(spec)
+            sys.modules[ROKUGA_MODULE] = module
+            loader.exec_module(module)
+        except Exception as e:  # noqa: BLE001
+            sys.modules.pop(ROKUGA_MODULE, None)
+            raise RokugaError(f"録画便の PC 側ソフトを、読みこめませんでした({type(e).__name__}: {e})") from None
+        if not (hasattr(module, "build_panel") and hasattr(module, "Runtime")):
+            sys.modules.pop(ROKUGA_MODULE, None)
+            raise RokugaError("置いてある録画便の PC 側ソフトが古く、この画面に組みこめません。「最新版を入れなおす」を押してください")
+        self.module = module
+
+    def start(self):
+        """待ち受けを始める(読みこみも、ここでする)。裏のスレッドから呼ぶ"""
+        with self._lock:
+            if self.runtime is not None:
+                return
+            try:
+                self._load()
+                module = self.module
+                runtime = module.Runtime(module.load_config(), script_path=module.SCRIPT_PATH)
+                runtime.start()
+                self.runtime, self.problem = runtime, ""
+                self.host.log(f"{LOG_PREFIX}録画便の受け口を動かしました(版 {self.version() or '不明'})")
+            except RokugaError as e:
+                self.problem = str(e)
+            except Exception as e:  # noqa: BLE001
+                self.problem = f"録画便の受け口を、動かせませんでした({type(e).__name__}: {e})"
+            self._changed()
+
+    def stop(self):
+        with self._lock:
+            runtime, self.runtime = self.runtime, None
+            if runtime is not None:
+                try:
+                    runtime.stop()
+                except Exception:  # noqa: BLE001
+                    pass
+            self._changed()
+
+    def reload(self):
+        """ファイルを入れかえたあとに呼ぶ。動いていたら止めて、新しいほうを読みこみなおして、また動かす"""
+        was_running = self.runtime is not None
+        self.stop()
+        self.module = None
+        sys.modules.pop(ROKUGA_MODULE, None)
+        if was_running or self.enabled():
+            self.start()
+        else:
+            self._changed()
+
+    def install(self):
+        """公開ページから取ってきて入れる(入れなおす)。裏のスレッドから呼ぶ"""
+        self.busy = "録画便の PC 側ソフトを、取ってきています..."
+        self._changed()
+        try:
+            tag = rokuga_download(self.home())
+            self.problem = ""
+            self.host.log(f"{LOG_PREFIX}録画便の PC 側ソフトを入れました({tag})")
+        except RokugaError as e:
+            self.problem = str(e)
+        except OSError as e:
+            self.problem = f"録画便の PC 側ソフトを、置けませんでした({e})"
+        finally:
+            self.busy = ""
+        self.reload()
+
+
 def _make_window_class(tk, ttk, messagebox):
     class RemoteWindow(tk.Toplevel):
         _worker = None
 
-        def __init__(self, host, service):
+        def __init__(self, host, service, rokuga=None):
             super().__init__(host.app)
-            self.host, self.service = host, service
+            self.host, self.service, self.rokuga = host, service, rokuga
             self.title("スマホから操作する")
-            self.geometry("900x560")
+            self.geometry("900x720")
             self.minsize(760, 460)
             self._closed = False
 
-            pad = ttk.Frame(self, padding=12)
-            pad.pack(fill=tk.BOTH, expand=True)
+            # 下の「閉じる」は、どのタブでも見えるように、タブの外に置く
+            bottom = ttk.Frame(self, padding=(12, 0, 12, 10))
+            bottom.pack(side=tk.BOTTOM, fill=tk.X)
+            ttk.Button(bottom, text="閉じる", command=self._close).pack(side=tk.RIGHT)
+            ttk.Label(bottom, foreground="#666666",
+                      text="この画面を閉じても、チェックが入っている間は、待ち受けを続けます。").pack(side=tk.LEFT)
+            book = ttk.Notebook(self)
+            book.pack(fill=tk.BOTH, expand=True, padx=8, pady=(8, 6))
+            pad = ttk.Frame(book, padding=12)
+            book.add(pad, text="  m2ts リモコン  ")
+            self._rokuga_tab = ttk.Frame(book, padding=(12, 10, 12, 4))
+            if rokuga is not None:
+                book.add(self._rokuga_tab, text="  録画便 PC受信  ")
+                self._build_rokuga_tab()
             ttk.Label(pad, justify="left", wraplength=780, text=(
                 "外出先のスマホ(Android アプリ「m2ts リモコン」)から、この PC の一覧を見て、エンコードを始められるようにします。\n"
                 "PC とスマホの両方で Tailscale をつないでおいてください。Tailscale の中からだけ、合言葉を知っている相手だけが、操作できます。"
@@ -973,11 +1185,6 @@ def _make_window_class(tk, ttk, messagebox):
             self.notes.configure(yscrollcommand=scroll.set)
             self.notes.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
             scroll.pack(side=tk.LEFT, fill=tk.Y)
-            bottom = ttk.Frame(pad)
-            bottom.pack(fill=tk.X, pady=(8, 0))
-            ttk.Button(bottom, text="閉じる", command=self._close).pack(side=tk.RIGHT)
-            ttk.Label(bottom, foreground="#666666",
-                      text="この画面を閉じても、チェックが入っている間は、待ち受けを続けます。").pack(side=tk.LEFT)
 
             self.protocol("WM_DELETE_WINDOW", self._close)
             self._shown = None
@@ -1038,11 +1245,104 @@ def _make_window_class(tk, ttk, messagebox):
             except Exception:  # noqa: BLE001
                 pass
             finally:
+                try:
+                    self._refresh_rokuga()
+                except Exception:  # noqa: BLE001
+                    pass
                 if not self._closed:
                     try:
                         self.after(700, self._refresh)
                     except Exception:  # noqa: BLE001
                         pass
+
+        # ---- 「録画便 PC受信」のタブ
+
+        def _build_rokuga_tab(self):
+            tab, rokuga = self._rokuga_tab, self.rokuga
+            ttk.Label(tab, justify="left", wraplength=820, text=(
+                "別のアプリ「録画便」(レコーダーの録画をスマホで受け取って、PC へ届けるアプリ)の、PC 側の受け口です。\n"
+                "上の「m2ts リモコン」とは、別のポート・別の合言葉で待ち受けます。"
+            )).pack(anchor="w")
+            self.rokuga_enabled_var = tk.BooleanVar(self, value=rokuga.enabled())
+            self._rokuga_check = ttk.Checkbutton(tab, text="録画便からの受信を受ける(アプリを起動している間、待ち受けます)",
+                                                 variable=self.rokuga_enabled_var, command=self._toggle_rokuga)
+            self._rokuga_check.pack(anchor="w", pady=(8, 4))
+            self._rokuga_body = ttk.Frame(tab)
+            self._rokuga_body.pack(fill=tk.BOTH, expand=True)
+            self._rokuga_panel = None
+            self._rokuga_shown = None
+
+        def _toggle_rokuga(self):
+            on = bool(self.rokuga_enabled_var.get())
+            self.rokuga.set_enabled(on)
+            threading.Thread(target=self.rokuga.start if on else self.rokuga.stop, daemon=True).start()
+
+        def _rokuga_install(self):
+            if self.rokuga.busy:
+                return
+            threading.Thread(target=self.rokuga.install, daemon=True).start()
+
+        def _rokuga_choose(self):
+            from tkinter import filedialog
+            chosen = filedialog.askdirectory(title="録画便の PC 側ソフト(diga_pc_receiver.pyw)があるフォルダを選ぶ", parent=self)
+            if not chosen:
+                return
+            chosen = os.path.normpath(chosen)
+            if not os.path.isfile(os.path.join(chosen, ROKUGA_MAIN)):
+                messagebox.showinfo("録画便", f"このフォルダには、{ROKUGA_MAIN} がありません。", parent=self)
+                return
+            self.rokuga.set_home(chosen)
+            threading.Thread(target=self.rokuga.reload, daemon=True).start()
+
+        def _refresh_rokuga(self):
+            """状態が変わったときだけ、タブの中身を作りなおす(ちらつきを避ける)"""
+            rokuga = self.rokuga
+            if rokuga is None or self._closed:
+                return
+            shown = (rokuga.serial, rokuga.installed(), rokuga.enabled(), rokuga.busy, rokuga.problem, id(rokuga.runtime))
+            if shown == self._rokuga_shown:
+                return
+            self._rokuga_shown = shown
+            self.rokuga_enabled_var.set(rokuga.enabled())
+            if self._rokuga_panel is not None:
+                self._rokuga_panel.close()
+                self._rokuga_panel = None
+            for child in self._rokuga_body.winfo_children():
+                child.destroy()
+            body = self._rokuga_body
+            installed = rokuga.installed()
+            self._rokuga_check.state(["!disabled"] if installed and not rokuga.busy else ["disabled"])
+            if rokuga.busy:
+                ttk.Label(body, text=rokuga.busy).pack(anchor="w", pady=(10, 0))
+                return
+            if rokuga.runtime is not None and rokuga.module is not None and not rokuga.problem:
+                # 動いているときは、録画便の PC 側ソフトの画面を、そのままここに出す
+                self._rokuga_panel = rokuga.module.build_panel(
+                    body, rokuga.runtime, embedded=True,
+                    on_updated=lambda: threading.Thread(target=rokuga.reload, daemon=True).start())
+                return
+            if rokuga.problem:
+                ttk.Label(body, foreground="#b00020", justify="left", wraplength=820, text=rokuga.problem).pack(anchor="w", pady=(8, 6))
+            if not installed:
+                ttk.Label(body, justify="left", wraplength=820, text=(
+                    "録画便の PC 側ソフトは、まだ入っていません。\n"
+                    "「入れる」を押すと、録画便の公開ページ(GitHub)から取ってきて、プラグインフォルダの中に置きます。\n"
+                    "すでに単体で使っている場合は、「使っているフォルダを選ぶ」で、合言葉や保存先をそのまま使えます"
+                    "(単体のほうは閉じてください)。"
+                )).pack(anchor="w", pady=(6, 8))
+                row = ttk.Frame(body)
+                row.pack(anchor="w")
+                ttk.Button(row, text="入れる(ダウンロード)", command=self._rokuga_install).pack(side=tk.LEFT)
+                ttk.Button(row, text="使っているフォルダを選ぶ...", command=self._rokuga_choose).pack(side=tk.LEFT, padx=(8, 0))
+                return
+            ttk.Label(body, justify="left", wraplength=820, text=(
+                "録画便の PC 側ソフトは、入っています(場所: " + rokuga.home() + ")。\n"
+                "上のチェックを入れると、待ち受けを始めて、ここに設定の画面が出ます。"
+            )).pack(anchor="w", pady=(6, 8))
+            row = ttk.Frame(body)
+            row.pack(anchor="w")
+            ttk.Button(row, text="最新版を入れなおす", command=self._rokuga_install).pack(side=tk.LEFT)
+            ttk.Button(row, text="別のフォルダを選ぶ...", command=self._rokuga_choose).pack(side=tk.LEFT, padx=(8, 0))
 
         def _draw_qr(self, text):
             """QR コードを描く(待ち受けていないときは、消す)。まわりに、読み取りに要る白い余白を取る"""
@@ -1072,6 +1372,8 @@ def _make_window_class(tk, ttk, messagebox):
 
         def _close(self):
             self._closed = True
+            if getattr(self, "_rokuga_panel", None) is not None:
+                self._rokuga_panel.close()
             self.destroy()
 
     return RemoteWindow
@@ -1089,6 +1391,7 @@ def register(host):
         app_module = types.SimpleNamespace(**getattr(type(app).__init__, "__globals__", {}))
     bridge = Bridge(host, app_module)
     service = Service(host, bridge)
+    rokuga = Rokuga(host)
     window_class = _make_window_class(tk, ttk, messagebox)
     state = {"window": None, "stopped": False}
 
@@ -1113,11 +1416,12 @@ def register(host):
                 return
         except tk.TclError:
             pass
-        state["window"] = window_class(host, service)
+        state["window"] = window_class(host, service, rokuga)
 
     def stop():
         state["stopped"] = True
         service.stop(for_good=True)
+        rokuga.stop()
         bridge.close()
 
     _ACTIVE["stop"] = stop
@@ -1125,6 +1429,8 @@ def register(host):
     app.after(120, pump)
     if service.enabled():
         threading.Thread(target=service.start, daemon=True).start()
+    if rokuga.enabled() and rokuga.installed():
+        threading.Thread(target=rokuga.start, daemon=True).start()
 
 
 _ACTIVE = {"stop": None}
