@@ -7,6 +7,7 @@ m2ts-encoder のプラグイン: スマホから操作する(Tailscale)
   ・選んだ録画に設定(おまかせ・プリセット)を割り当てて、エンコードを始める・止める
   ・進み具合とログを見る、終わったことを知る
   ・対象フォルダを選んで、スキャンしなおす
+  ・変換済みの録画の、元のファイル(m2ts など)を削除する(この画面で「削除できるようにする」にチェックを入れたときだけ)
 
 つなぎかた:
   ・PC とスマホの両方に Tailscale を入れて、同じアカウントでつないでおきます。
@@ -16,13 +17,15 @@ m2ts-encoder のプラグイン: スマホから操作する(Tailscale)
   ・つなぐには、この画面に出る「合言葉」が要ります。合言葉を知らない相手の操作は、受けません(まちがいが続いた相手は、しばらく断ります)。
 
 できないようにしてあること:
-  ・ファイルの中身を送ること、ファイルを消すこと・動かすこと、好きなコマンドを動かすこと。
+  ・ファイルの中身を送ること、ファイルを動かすこと、好きなコマンドを動かすこと。
     スマホからできるのは、上に書いた操作だけです(フォルダ選びのために、フォルダの名前は見えます)。
+  ・ファイルを消すことは、ふだんはできません。この画面でチェックを入れたときだけ、変換済みの録画の元のファイルを削除できます
+    (本体の「変換済みm2tsを削除」と同じ条件: 変換後の mkv/mp4 がいま実際にあるものだけ。mkv/mp4 は消しません)。
 
 本体の内部を借りています: app.tree / app.row_data / app._row_order(一覧)、app.scanning / app.encoding_running / app.status_var(状態)、
 app.folder / app.recursive_var / app._apply_folder() / app.start_scan()(スキャン)、app._all_bat_entries()(設定の一覧)、
 app._refresh_row_values() / app._begin_encoding() / app.request_stop()(エンコード)、app._append_log(ログを控えるために包みます)、
-find_rplsinfo(スキャンの前に、rplsinfo があるか確かめる)。
+find_rplsinfo(スキャンの前に、rplsinfo があるか確かめる)、app._is_recording_row() / app._converted_file_exists_now()(削除してよい行か確かめる)。
 本体の更新のあとで動かなくなったら、まずここを疑ってください。
 
 「録画便 PC受信」のタブ:
@@ -60,7 +63,7 @@ import zipfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 PLUGIN_API_VERSION = 1
-PLUGIN_VERSION = "2026.12.07.3"
+PLUGIN_VERSION = "2026.12.08.1"
 
 MENU_LABEL = "スマホから操作する..."
 LOG_PREFIX = "[スマホから操作] "
@@ -614,6 +617,7 @@ class Bridge:
                 "program": str(data.get("program_name") or ""), "channel": str(data.get("channel") or ""),
                 "date": str(data.get("broadcast_date") or ""), "converted": bool(data.get("converted")),
                 "preset": str(data.get("bat_name") or ""), "status": str(data.get("status") or ""), "diag": diag,
+                "deletable": self._deletable(data),
             })
         try:
             status_text = str(app.status_var.get())
@@ -629,7 +633,7 @@ class Bridge:
             "scanning": bool(getattr(app, "scanning", False)), "encoding": bool(getattr(app, "encoding_running", False)),
             "stopping": bool(getattr(app, "encoding_running", False) and getattr(app, "stop_requested", False)),
             "status": status_text, "presets": self.presets(), "rows": rows, "log_seq": self.log_seq,
-            "result": self.last_result,
+            "result": self.last_result, "can_delete": self.delete_allowed(),
         }
 
     # ---- 変える
@@ -677,6 +681,70 @@ class Bridge:
         self.host.log(f"{LOG_PREFIX}スマホから、エンコードを始めます({len(queue_items)}件)")
         self.app._begin_encoding(queue_items)
         return {"count": len(queue_items)}
+
+    # ---- 変換済みの元ファイルを削除する
+    def delete_allowed(self):
+        return str(self.host.settings.get(SETTINGS_PREFIX + "allow_delete", "0")) == "1"
+
+    def _deletable(self, data):
+        """本体の「変換済みm2tsを削除」と同じ条件: 変換済みで、録画そのもののファイルで、ノイズ検査の途中でない"""
+        if not data.get("converted") or data.get("noise_state") in ("pending", "interrupted"):
+            return False
+        try:
+            return bool(self.app._is_recording_row(data))
+        except Exception:  # noqa: BLE001
+            return False
+
+    def delete(self, ids):
+        """
+        選んだ行のうち、変換済みのものの、元のファイル(m2ts など)を削除する。変換後の mkv/mp4 は消さない。
+        ids は必ず要る(「ぜんぶ」という頼みかたは、受けない)。変換後のファイルがいま実際にあるかを、1件ずつ確かめてから消す。
+        """
+        if not self.delete_allowed():
+            raise ApiError("PC の側で、スマホからの削除が許されていません。PC の「スマホから操作する」の画面で、"
+                           "「変換済みの元ファイルを削除できるようにする」にチェックを入れてください", 403)
+        self._busy_check()
+        app = self.app
+        exists_now = getattr(app, "_converted_file_exists_now", None)
+        if not callable(exists_now) or not callable(getattr(app, "_is_recording_row", None)):
+            raise ApiError("PC の m2ts-encoder が古いので、削除できません。PC のアプリを新しい版にしてください", 501)
+        deleted, skipped, errors = [], [], []
+        for iid in self._known(ids):
+            data = app.row_data[iid]
+            path = str(data.get("path", ""))
+            name = os.path.basename(path)
+            if not self._deletable(data):
+                skipped.append({"file": name, "reason": "変換済みではありません" if not data.get("converted") else "いまは削除できません"})
+                continue
+            if not exists_now(data):
+                # 「変換済み」の印はスキャンしたときのもの。変換後のファイルがもう無いなら、元のファイルは消さない
+                data["converted"] = False
+                try:
+                    app.tree.set(iid, "converted", "✕")
+                    app.tree.item(iid, tags=("converted_no",))
+                except Exception:  # noqa: BLE001
+                    pass
+                skipped.append({"file": name, "reason": "変換後のファイル(mkv/mp4)が見つかりません"})
+                continue
+            try:
+                os.remove(path)
+            except OSError as error:
+                errors.append({"file": name, "reason": str(error)})
+                continue
+            deleted.append(name)
+            self.host.log(f"{LOG_PREFIX}スマホから、変換済みの元ファイルを削除しました: {path}")
+            try:
+                app.tree.delete(iid)
+            except Exception:  # noqa: BLE001
+                pass
+            del app.row_data[iid]
+        if deleted:
+            try:
+                app.status_var.set(f"{len(deleted)}件の元のファイルを削除しました(スマホから)。")
+            except Exception:  # noqa: BLE001
+                pass
+        return {"deleted": len(deleted), "deleted_names": deleted[:20], "skipped": skipped[:20], "errors": errors[:20],
+                "skipped_count": len(skipped), "error_count": len(errors)}
 
     def stop(self):
         if not getattr(self.app, "encoding_running", False):
@@ -932,6 +1000,14 @@ class Service:
             result = bridge.call(lambda: bridge.scan(folder, recursive))
             self.note(f"{address}: スキャンを始めました" + (f"({folder})" if folder else ""))
             return result
+        if method == "POST" and path == "/api/delete":
+            ids = body.get("ids")
+            if not isinstance(ids, list) or not ids:
+                raise ApiError("削除する録画を、選んでください")
+            result = bridge.call(lambda: bridge.delete(ids))
+            self.note(f"{address}: 変換済みの元ファイルを {result['deleted']}件、削除しました"
+                      + (f"(見送り {result['skipped_count'] + result['error_count']}件)" if result["skipped_count"] + result["error_count"] else ""))
+            return result
         raise ApiError("その頼みは、分かりません(スマホのアプリか、このプラグインを、新しい版にしてください)", 404)
 
 
@@ -1150,6 +1226,11 @@ def _make_window_class(tk, ttk, messagebox):
             ttk.Checkbutton(pad, text="スマホからの操作を受ける(アプリを起動している間、待ち受けます)", variable=self.enabled_var,
                             command=self._toggle).pack(anchor="w", pady=(12, 4))
 
+            self.delete_var = tk.BooleanVar(value=str(host.settings.get(SETTINGS_PREFIX + "allow_delete", "0")) == "1")
+            ttk.Checkbutton(pad, variable=self.delete_var, command=self._toggle_delete,
+                            text="スマホから、変換済みの元ファイル(m2ts など)を削除できるようにする(ごみ箱には入りません。mkv/mp4 は消しません)"
+                            ).pack(anchor="w", pady=(0, 4))
+
             row = ttk.Frame(pad)
             row.pack(fill=tk.X, pady=(6, 0))
             qr_box = ttk.LabelFrame(row, text="QR コード", padding=6)
@@ -1199,6 +1280,19 @@ def _make_window_class(tk, ttk, messagebox):
                 threading.Thread(target=self.service.start, daemon=True).start()
             else:
                 self.service.stop()
+
+        def _toggle_delete(self):
+            on = bool(self.delete_var.get())
+            if on and not messagebox.askyesno(
+                    "確認", "スマホから、変換済みの録画の元のファイル(m2ts など)を削除できるようにしますか?\n\n"
+                    "・削除したファイルは、ごみ箱に入らず、元に戻せません。\n"
+                    "・対象は、変換後の mkv/mp4 がいま実際にある録画だけです(mkv/mp4 は消しません)。\n"
+                    "・合言葉を知っている相手なら、だれでも削除できるようになります。", icon="warning", parent=self):
+                self.delete_var.set(False)
+                return
+            self.host.settings[SETTINGS_PREFIX + "allow_delete"] = "1" if on else "0"
+            self.host.save_settings()
+            self.service.note("スマホからの削除を、" + ("できるようにしました" if on else "できないようにしました"))
 
         def _renew(self):
             if messagebox.askyesno("確認", "合言葉を作りなおしますか?\nスマホのアプリにも、新しい合言葉を入れなおす必要があります。", parent=self):
