@@ -76,6 +76,20 @@
       "version": "2026.12.08.1",
       "sha256": "9d5caec595a55da8621f9542c9999e6e5384d63466c7864a9f0678f5149cc605",
       "notes": "スマホから、変換済みの録画の元ファイルを削除できるようにしました(この画面でチェックを入れたときだけ)"
+    },
+    {
+      "file": "diga_plugin_v3.27.py",
+      "title": "レコーダーから取得",
+      "version": "2026.12.09.1",
+      "sha256": "105256afd572cde645c72e3cc6f91ca866fa25ee74d7f963a7c4397d48be42e9",
+      "notes": "インストーラー版で、鍵ツール用の Python を正しく選べるようにしました。pydtcpip の更新が断られたときは入れ直します"
+    },
+    {
+      "file": "diga_keyregen_plugin.py",
+      "title": "資格情報を再生成",
+      "version": "2026.12.09.1",
+      "sha256": "63ab8a2eb0a050307dc6dde7d84a15aec8026c411838dbd221deab8aa378cea2",
+      "notes": "インストーラー版でも環境を作れるようにしました(使える Python が無いときは uv が用意します)。別に diga_support フォルダが必要です"
     }
   ]
 }

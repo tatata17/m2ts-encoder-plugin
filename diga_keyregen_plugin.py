@@ -19,6 +19,7 @@ from tkinter import filedialog, messagebox, ttk
 from typing import Optional
 
 PLUGIN_API_VERSION = 1
+PLUGIN_VERSION = "2026.12.09.1"   # 自動更新の一覧(plugins.json)が見る版。中身を変えたら上げる
 KEYREGEN_VERSION_LABEL = "1.1"
 
 DTCP_KEYREGISTER_SHA256 = (
