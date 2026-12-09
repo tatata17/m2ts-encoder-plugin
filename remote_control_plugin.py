@@ -63,7 +63,7 @@ import zipfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 PLUGIN_API_VERSION = 1
-PLUGIN_VERSION = "2026.12.08.1"
+PLUGIN_VERSION = "2026.12.09.4"
 
 MENU_LABEL = "スマホから操作する..."
 LOG_PREFIX = "[スマホから操作] "
@@ -76,7 +76,11 @@ CODE_LENGTH = 12
 MAX_FAILURES, LOCK_SECONDS = 8, 300                   # 合言葉をこの回数まちがえた相手は、この秒数、断る
 LOG_KEEP = 3000                                       # 控えておくログの行数
 MAX_BODY = 1024 * 1024
-UI_TIMEOUT = 15.0
+UI_TIMEOUT = 15.0                                     # 頼みが、画面のスレッドで始まるのを待つ時間(過ぎたら、その頼みは捨てる)
+UI_RUN_TIMEOUT = 60.0                                 # 始まった頼みが、終わるのを待つ時間
+SOCKET_TIMEOUT = 20.0                                 # 何も送ってこない相手を、切るまでの時間
+MAX_CONNECTIONS = 16                                  # 同時に受ける数(超えたぶんは、すぐ切る)
+MAX_IDS = 5000                                        # 1回の頼みで受ける、録画の数
 QR_PIXELS = 236                                       # 画面に出す QR コードの大きさ(余白こみ)
 _NO_WINDOW = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
 
@@ -483,6 +487,8 @@ class Bridge:
         self.log_lines = collections.deque(maxlen=LOG_KEEP)      # (通し番号, 行)
         self.log_seq = 0
         self.lock = threading.Lock()
+        self.job_lock = threading.Lock()
+        self.keep_log = False             # 待ち受けている間だけ、ログを控える
         self.was_encoding = False
         self.run_ids = []                 # いまのエンコードで、対象にした行
         self.last_result = None           # 最後に終わったエンコードの結果(スマホの通知に使う)
@@ -500,7 +506,7 @@ class Bridge:
 
         def append(line):
             try:
-                if self.active:
+                if self.active and self.keep_log:
                     with self.lock:
                         self.log_seq += 1
                         self.log_lines.append((self.log_seq, str(line)))
@@ -520,17 +526,35 @@ class Bridge:
         except Exception:  # noqa: BLE001
             pass
 
+    def set_keep_log(self, on):
+        """待ち受けを始めた・止めたとき: 止めている間は、ログを控えない(控えてあったものも、捨てる。通し番号は、続きから)"""
+        with self.lock:
+            self.keep_log = bool(on)
+            if not on:
+                self.log_lines.clear()
+
     def log_after(self, after):
         with self.lock:
             return {"seq": self.log_seq, "lines": [text for seq, text in self.log_lines if seq > after][-800:]}
 
     # ---- 画面のスレッドへ渡す
     def call(self, function):
-        """待ち受けのスレッドから呼ぶ: function を画面のスレッドで動かして、結果を待つ"""
-        job = {"function": function, "done": threading.Event(), "result": None, "error": None}
+        """
+        待ち受けのスレッドから呼ぶ: function を画面のスレッドで動かして、結果を待つ。
+        UI_TIMEOUT のうちに始まらなかった頼みは「捨てた」と印を付ける(pump は、印の付いた頼みを動かさない)。
+        スマホに「できませんでした」と返した頼みが、あとから動いてしまう(たとえば、あとから削除が走る)ことが、ないように。
+        """
+        job = {"function": function, "done": threading.Event(), "result": None, "error": None, "state": "queued"}
         self.jobs.put(job)
         if not job["done"].wait(UI_TIMEOUT):
-            raise ApiError("PC の画面が、いま応えられません(確認の画面が開いたままになっていませんか)", 503)
+            with self.job_lock:
+                if job["state"] == "queued":
+                    job["state"] = "dropped"
+            if job["state"] == "dropped":
+                raise ApiError("PC の画面が、いま応えられません(確認の画面が開いたままになっていませんか)。頼みは、取り消しました", 503)
+            # ちょうど動きはじめていた: 終わるのを待つ(取り消せないので、結果をそのまま返す)
+            if not job["done"].wait(UI_RUN_TIMEOUT):
+                raise ApiError("PC で、頼みを始めましたが、まだ終わっていません。結果は、一覧を読みなおして確かめてください", 504)
         if job["error"] is not None:
             raise job["error"]
         return job["result"]
@@ -546,12 +570,17 @@ class Bridge:
                 job = self.jobs.get_nowait()
             except queue.Empty:
                 break
+            with self.job_lock:
+                if job["state"] != "queued":
+                    continue                     # 待ちきれずに捨てられた頼み(動かさない)
+                job["state"] = "running"
             try:
                 job["result"] = job["function"]()
             except ApiError as e:
                 job["error"] = e
             except Exception as e:  # noqa: BLE001
                 job["error"] = ApiError(f"PC の側でエラーになりました: {type(e).__name__}: {e}", 500)
+            job["state"] = "done"
             job["done"].set()
 
     def _watch_encoding(self):
@@ -650,7 +679,7 @@ class Bridge:
         raise ApiError("その設定は、PC にありません。一覧を読みなおしてください", 404)
 
     def _known(self, ids):
-        rows = [str(i) for i in (ids or []) if str(i) in self.app.row_data]
+        rows = [i for i in clean_ids(ids) if i in self.app.row_data]
         if not rows:
             raise ApiError("選んだ録画が、PC の一覧にありません。一覧を読みなおしてください", 404)
         return rows
@@ -775,6 +804,72 @@ class Bridge:
         return {}
 
 
+def clean_ids(ids, required=False):
+    """
+    スマホから届いた「録画の一覧」を確かめる。文字列の並びだけを受ける(数・入れ子・長すぎるものは、断る)。
+    None は「指定なし」(required のときは、断る)。同じものが重なっていたら、1つにする。
+    """
+    if ids is None and not required:
+        return []
+    if not isinstance(ids, list) or (required and not ids):
+        raise ApiError("録画を、選んでください")
+    if len(ids) > MAX_IDS:
+        raise ApiError("一度に選べる数を、超えています", 413)
+    seen, out = set(), []
+    for item in ids:
+        if not isinstance(item, str) or not item or len(item) > 200:
+            raise ApiError("送られたものを、読めません")
+        if item not in seen:
+            seen.add(item)
+            out.append(item)
+    return out
+
+
+def clean_preset(value):
+    """設定の名前(無ければ空)。文字列だけを受ける"""
+    if value is None or value == "":
+        return ""
+    if not isinstance(value, str) or len(value) > 300:
+        raise ApiError("送られたものを、読めません")
+    return value
+
+
+def read_length(value):
+    """Content-Length を読む。数字でない・負の数・大きすぎるものは、断る(負の数を通すと、相手が切るまで読みつづけてしまう)"""
+    text = str(value or "0").strip()
+    if not text.isdigit():
+        raise ApiError("送られたものを、読めません")
+    length = int(text)
+    if length > MAX_BODY:
+        raise ApiError("送られたものが、大きすぎます", 413)
+    return length
+
+
+class LimitedServer(ThreadingHTTPServer):
+    """同時に受ける数に、上限のある待ち受け。上限を超えた相手は、すぐ切る(つなぎっぱなしで、スレッドを増やされないように)"""
+    daemon_threads = True
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._slots = threading.BoundedSemaphore(MAX_CONNECTIONS)
+
+    def process_request(self, request, client_address):
+        if not self._slots.acquire(blocking=False):
+            self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except Exception:  # noqa: BLE001
+            self._slots.release()
+            raise
+
+    def process_request_thread(self, request, client_address):
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._slots.release()
+
+
 # ----------------------------------------------------------------------
 # 待ち受け
 # ----------------------------------------------------------------------
@@ -810,6 +905,7 @@ def make_handler(service):
     class Handler(BaseHTTPRequestHandler):
         server_version = "m2ts-remote"
         protocol_version = "HTTP/1.1"
+        timeout = SOCKET_TIMEOUT               # 何も送ってこない相手・途中で止まった相手は、切る
 
         def log_message(self, *args):          # 標準エラーには、何も書かない
             pass
@@ -839,10 +935,10 @@ def make_handler(service):
                 query = {k: v[0] for k, v in urllib.parse.parse_qs(parsed.query).items()}
                 body = {}
                 if method == "POST":
-                    length = int(self.headers.get("Content-Length") or 0)
-                    if length > MAX_BODY:
-                        raise ApiError("送られたものが、大きすぎます", 413)
+                    length = read_length(self.headers.get("Content-Length"))
                     raw = self.rfile.read(length) if length else b""
+                    if len(raw) != length:
+                        raise ApiError("送られたものを、読めません")
                     try:
                         body = json.loads(raw.decode("utf-8")) if raw else {}
                     except ValueError:
@@ -852,9 +948,11 @@ def make_handler(service):
                 result = service.route(method, parsed.path, query, body, address)
                 self._send(200, {"ok": True, **result})
             except ApiError as e:
+                if e.code in (400, 413):
+                    self.close_connection = True     # 本文を読みきっていないかもしれないので、このつなぎは使いまわさない
                 self._send(e.code, {"ok": False, "error": str(e)})
-            except (BrokenPipeError, ConnectionError):
-                pass
+            except (BrokenPipeError, ConnectionError, TimeoutError):
+                self.close_connection = True
             except Exception as e:  # noqa: BLE001
                 try:
                     self._send(500, {"ok": False, "error": f"PC の側でエラーになりました: {type(e).__name__}"})
@@ -932,7 +1030,7 @@ class Service:
             port, errors = self.port(), []
             for address in addresses:
                 try:
-                    server = ThreadingHTTPServer((address, port), make_handler(self))
+                    server = LimitedServer((address, port), make_handler(self))
                 except OSError as e:
                     errors.append(f"{address}:{port} … {e}")
                     continue
@@ -943,6 +1041,7 @@ class Service:
                 self.problem = "待ち受けを始められません(ポートを、ほかのソフトが使っていませんか): " + " / ".join(errors)
                 return False
             self.problem = ""
+            self.bridge.set_keep_log(True)
             self.note("待ち受けを始めました: " + ", ".join(f"{a}:{port}" for a in self.addresses()))
             self.host.log(f"{LOG_PREFIX}待ち受けを始めました({', '.join(self.addresses())} ポート {port})")
             return True
@@ -951,6 +1050,7 @@ class Service:
         with self.lock:
             servers, self.servers = self.servers, []
             self.closed = self.closed or for_good
+        self.bridge.set_keep_log(False)
         for _address, server in servers:
             try:
                 server.shutdown()
@@ -960,6 +1060,17 @@ class Service:
         if servers:
             self.note("待ち受けを止めました")
             self.host.log(f"{LOG_PREFIX}待ち受けを止めました")
+
+    def stop_later(self, then_start=False):
+        """
+        画面から止めるとき: 別のスレッドで止める。待ち受けを始めている最中(Tailscale のアドレスを調べている間)は、
+        止めるのが数秒待たされるので、画面のスレッドでは待たない。then_start なら、止めたあとで、始めなおす(ポートを変えたとき)。
+        """
+        def work():
+            self.stop()
+            if then_start and self.enabled():
+                self.start()
+        threading.Thread(target=work, daemon=True).start()
 
     def tick(self):
         """画面のスレッドで、くり返し呼ぶ: オンなのに待ち受けていなければ、ときどき、もう一度ためす"""
@@ -981,12 +1092,12 @@ class Service:
         if method == "GET" and path == "/api/folders":
             return list_folders(query.get("path", ""))
         if method == "POST" and path == "/api/assign":
-            ids, preset = body.get("ids"), str(body.get("preset") or "")
+            ids, preset = clean_ids(body.get("ids"), required=True), clean_preset(body.get("preset"))
             result = bridge.call(lambda: bridge.assign(ids, preset))
             self.note(f"{address}: {result['count']}件に、設定を" + ("割り当てました" if preset else "外しました"))
             return result
         if method == "POST" and path == "/api/start":
-            ids, preset = body.get("ids"), str(body.get("preset") or "")
+            ids, preset = clean_ids(body.get("ids")), clean_preset(body.get("preset"))
             result = bridge.call(lambda: bridge.start(ids, preset))
             self.note(f"{address}: エンコードを始めました({result['count']}件)")
             return result
@@ -995,15 +1106,15 @@ class Service:
             self.note(f"{address}: 中止を頼まれました")
             return result
         if method == "POST" and path == "/api/scan":
-            folder = str(body.get("folder") or "")
+            folder = body.get("folder") or ""
+            if not isinstance(folder, str) or len(folder) > 1000:
+                raise ApiError("送られたものを、読めません")
             recursive = body.get("recursive") if isinstance(body.get("recursive"), bool) else None
             result = bridge.call(lambda: bridge.scan(folder, recursive))
             self.note(f"{address}: スキャンを始めました" + (f"({folder})" if folder else ""))
             return result
         if method == "POST" and path == "/api/delete":
-            ids = body.get("ids")
-            if not isinstance(ids, list) or not ids:
-                raise ApiError("削除する録画を、選んでください")
+            ids = clean_ids(body.get("ids"), required=True)
             result = bridge.call(lambda: bridge.delete(ids))
             self.note(f"{address}: 変換済みの元ファイルを {result['deleted']}件、削除しました"
                       + (f"(見送り {result['skipped_count'] + result['error_count']}件)" if result["skipped_count"] + result["error_count"] else ""))
@@ -1279,7 +1390,7 @@ def _make_window_class(tk, ttk, messagebox):
                 self.service.code()
                 threading.Thread(target=self.service.start, daemon=True).start()
             else:
-                self.service.stop()
+                self.service.stop_later()
 
         def _toggle_delete(self):
             on = bool(self.delete_var.get())
@@ -1309,8 +1420,7 @@ def _make_window_class(tk, ttk, messagebox):
             self.host.settings[SETTINGS_PREFIX + "port"] = str(port)
             self.host.save_settings()
             if self.service.enabled():
-                self.service.stop()
-                threading.Thread(target=self.service.start, daemon=True).start()
+                self.service.stop_later(then_start=True)
 
         def _refresh(self):
             if self._closed:
