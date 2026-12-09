@@ -27,7 +27,7 @@ from tkinter import filedialog, messagebox, ttk
 from typing import Dict, List, Optional, Tuple
 
 PLUGIN_API_VERSION = 1
-PLUGIN_VERSION = "2026.12.09.4"   # 自動更新の一覧(plugins.json)が見る版。中身を変えたら上げる
+PLUGIN_VERSION = "2026.12.09.5"   # 自動更新の一覧(plugins.json)が見る版。中身を変えたら上げる
 
 NO_PROGRAM_INFO = "(番組情報を取得できませんでした)"
 
@@ -42,6 +42,25 @@ _ILLEGAL_CHAR_TO_FULLWIDTH: Dict[str, str] = {
     ">": "＞",
     "|": "｜",
 }
+
+
+# 取得の一覧を途中で止める条件
+DIGA_BUSY_LIMIT = 3   # レコーダーが「今は受け付けられない」(HTTP 503)を、この件数続けて返したら止める
+
+
+def _diga_failure_kind(message: str) -> str:
+    """失敗の理由を、やり直す意味があるかで分ける。
+
+    "no_key" … 鍵(credentials.env)が無い・読めない。何度やっても同じなので、一覧ごと止める
+    "busy"   … レコーダーが HTTP 503 を返した。続くようなら一覧ごと止める
+    ""       … それ以外(今までどおり、やり直してから次へ進む)
+    """
+    text = message or ""
+    if "Place credentials" in text or "PYDTCPIP_CERTIFICATE" in text:
+        return "no_key"
+    if "HTTP 503" in text:
+        return "busy"
+    return ""
 
 
 def _sanitize_title(title: str) -> str:
@@ -1953,6 +1972,7 @@ class DigaWindow(tk.Toplevel):
                     f"実際に取得するのは {len(to_download)} 件です",
                 )
             )
+        busy_in_a_row = 0
         for index, (entry, out_path) in enumerate(to_download, start=1):
             title = entry.get("title", "")
             if self.cancel_requested:
@@ -2005,6 +2025,29 @@ class DigaWindow(tk.Toplevel):
                         message = "中断しました"
                 problems.append(f"{title}: {message}")
                 self.queue.put(("file_error", title, message))
+                if self.cancel_requested:
+                    continue
+                kind = _diga_failure_kind(message)
+                busy_in_a_row = busy_in_a_row + 1 if kind == "busy" else 0
+                stop_reason = ""
+                if kind == "no_key":
+                    stop_reason = (
+                        "鍵(credentials.env)が見つからないため、残りの取得を止めました。"
+                        "「資格情報フォルダを開く」で、ファイルがあるか確かめてください"
+                    )
+                elif busy_in_a_row >= DIGA_BUSY_LIMIT:
+                    stop_reason = (
+                        f"レコーダーが {busy_in_a_row} 件続けて応じなかった(HTTP 503)ため、残りの取得を止めました。"
+                        "ほかの機器で再生・取得していないか、録画やダビングの最中でないかを確かめて、時間をおいてから試してください"
+                    )
+                if stop_reason:
+                    rest = len(to_download) - index
+                    if rest:
+                        problems.append(f"未実行 {rest} 件(保存リストに残しています)")
+                    self.queue.put(("notice", stop_reason))
+                    break
+            if result.get("ok"):
+                busy_in_a_row = 0
         self.queue.put(("all_done", saved, problems, fallback_count, skipped))
 
     def _save_with_retry(self, entry: dict, out_path: str) -> dict:
@@ -2029,6 +2072,8 @@ class DigaWindow(tk.Toplevel):
             message = result.get("message") or ""
             if "既にあります" in message:
                 return result
+            if _diga_failure_kind(message) == "no_key":
+                return result  # 鍵が無いのは、待ってやり直しても直らない
             if attempt >= 3:
                 result = dict(result)
                 result["message"] = message + " (3回試行しました)"

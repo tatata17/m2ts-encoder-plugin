@@ -80,9 +80,9 @@
     {
       "file": "diga_plugin.py",
       "title": "レコーダーから取得",
-      "version": "2026.12.09.4",
-      "sha256": "2a9d65459dd5a9a6796b07daa366b45ea714eadd9abbbcecdde502bacb95273a",
-      "notes": "pydtcpip を動かせないとき、その理由を画面とログに出すようにしました"
+      "version": "2026.12.09.5",
+      "sha256": "73812f4ee4e31a21cb246e92d90a8e61e0db8a6028b06a8e1a5e9e4f6ed32844",
+      "notes": "鍵が見つからないときと、レコーダーが続けて応じない(HTTP 503)ときは、残りの取得を止めて理由を出すようにしました(残りは保存リストに残ります)"
     },
     {
       "file": "diga_keyregen_plugin.py",
