@@ -29,7 +29,7 @@ PLUGINS = [                                    # (ファイル, 一覧に出す�
     ("disc_rescue_plugin.py", "読みにくいディスクを ISO に救い出す"),
     ("video_repair_plugin.py", "壊れた動画を直す"),
     ("remote_control_plugin.py", "スマホから操作する"),
-    ("diga_plugin_v3.27.py", "レコーダーから取得"),
+    ("diga_plugin.py", "レコーダーから取得"),
     ("diga_keyregen_plugin.py", "資格情報を再生成"),
 ]
 VERSION_LINE = re.compile(r'^PLUGIN_VERSION\s*=\s*["\']([0-9][0-9.]*)["\']', re.MULTILINE)

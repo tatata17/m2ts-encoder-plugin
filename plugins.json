@@ -78,11 +78,11 @@
       "notes": "スマホから、変換済みの録画の元ファイルを削除できるようにしました(この画面でチェックを入れたときだけ)"
     },
     {
-      "file": "diga_plugin_v3.27.py",
+      "file": "diga_plugin.py",
       "title": "レコーダーから取得",
-      "version": "2026.12.09.1",
-      "sha256": "105256afd572cde645c72e3cc6f91ca866fa25ee74d7f963a7c4397d48be42e9",
-      "notes": "インストーラー版で、鍵ツール用の Python を正しく選べるようにしました。pydtcpip の更新が断られたときは入れ直します"
+      "version": "2026.12.09.2",
+      "sha256": "e34f75cffe4a12986f8b5a28354ed5f9eb7af8771627c48afe63c8a1b22abd91",
+      "notes": "インストーラー版で、鍵ツール用の Python を正しく選べるようにしました。pydtcpip の更新が断られたときは入れ直します。ファイル名が diga_plugin.py に変わりました(前の名前のファイルは .bak にして残します)"
     },
     {
       "file": "diga_keyregen_plugin.py",

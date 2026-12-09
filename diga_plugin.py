@@ -28,7 +28,7 @@ from tkinter import filedialog, messagebox, ttk
 from typing import Dict, List, Optional, Tuple
 
 PLUGIN_API_VERSION = 1
-PLUGIN_VERSION = "2026.12.09.1"   # 自動更新の一覧(plugins.json)が見る版。中身を変えたら上げる
+PLUGIN_VERSION = "2026.12.09.2"   # 自動更新の一覧(plugins.json)が見る版。中身を変えたら上げる
 
 NO_PROGRAM_INFO = "(番組情報を取得できませんでした)"
 
@@ -2873,7 +2873,27 @@ def _open_setup_window(host) -> None:
     _setup_window_holder["win"] = DigaSetupWindow(host)
 
 
+def _retire_old_copies(host) -> None:
+    """名前に版が付いていた頃のファイル(diga_plugin_v3.27.py など)が同じフォルダに残っていたら、
+    「名前.py.bak」に変えて読みこまれないようにする(同じ項目が2つ出るのを防ぐ。消しはしない)"""
+    try:
+        here = os.path.abspath(__file__)
+        folder = os.path.dirname(here)
+        for name in os.listdir(folder):
+            path = os.path.join(folder, name)
+            if not re.fullmatch(r"diga_plugin_v[0-9.]+\.py", name, re.IGNORECASE) or os.path.normcase(path) == os.path.normcase(here):
+                continue
+            os.replace(path, path + ".bak")
+            host.log(f"[レコーダー取得] 前の名前のファイルを {name}.bak に変えました。メニューに同じ項目が2つ出ているときは、アプリを起動しなおすと1つになります")
+    except Exception as e:
+        try:
+            host.log(f"[レコーダー取得] 前の名前のファイルを片づけられませんでした: {e}")
+        except Exception:
+            pass
+
+
 def register(host) -> None:
+    _retire_old_copies(host)
     host.register_scan_extension(".ts", default=True)
     host.register_program_info_provider(_diga_info_provider)
     host.register_output_name_fallback(_diga_output_name_fallback)
