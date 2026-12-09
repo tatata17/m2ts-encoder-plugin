@@ -80,9 +80,9 @@
     {
       "file": "diga_plugin.py",
       "title": "レコーダーから取得",
-      "version": "2026.12.09.2",
-      "sha256": "e34f75cffe4a12986f8b5a28354ed5f9eb7af8771627c48afe63c8a1b22abd91",
-      "notes": "インストーラー版で、鍵ツール用の Python を正しく選べるようにしました。pydtcpip の更新が断られたときは入れ直します。ファイル名が diga_plugin.py に変わりました(前の名前のファイルは .bak にして残します)"
+      "version": "2026.12.09.3",
+      "sha256": "7133a43adbd51103d393893ece8eade8557abe55f40c49bbfe7f5e146075b7bb",
+      "notes": "pydtcpip が入っていても動かないときは「壊れています」と出し、入れ直せるようにしました(土台の Python が壊れているときは、別の Python で試します)。中止を押したあとに入れ直しが始まる不具合を直しました"
     },
     {
       "file": "diga_keyregen_plugin.py",

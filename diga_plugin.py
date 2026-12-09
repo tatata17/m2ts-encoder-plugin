@@ -1,8 +1,7 @@
 # -*- coding: utf-8 -*-
-"""diga_plugin.py - レコーダー (DTCP-IP) から録画を取得するプラグイン (個人用・非公開)
+"""diga_plugin.py - レコーダー (DTCP-IP) から録画を取得するプラグイン
 
 m2ts-encoder のプラグインフォルダ (アプリデータフォルダの plugins) に置く。
-公開リポジトリには絶対に入れないこと。
 
 やっていること:
 - ツールメニューに「レコーダーから取得... (個人用)」を追加し、pydtcpip で録画を
@@ -28,7 +27,7 @@ from tkinter import filedialog, messagebox, ttk
 from typing import Dict, List, Optional, Tuple
 
 PLUGIN_API_VERSION = 1
-PLUGIN_VERSION = "2026.12.09.2"   # 自動更新の一覧(plugins.json)が見る版。中身を変えたら上げる
+PLUGIN_VERSION = "2026.12.09.3"   # 自動更新の一覧(plugins.json)が見る版。中身を変えたら上げる
 
 NO_PROGRAM_INFO = "(番組情報を取得できませんでした)"
 
@@ -770,6 +769,24 @@ def find_diga_helper_python() -> Optional[str]:
     return None
 
 
+def diga_helper_python_works(python: Optional[str]) -> bool:
+    """見つけた Python で、実際に pydtcpip を読みこめるかを確かめる。
+
+    ファイルがあっても、土台の Python が壊れている・消えていると動かない
+    (uv の管理する Python を Windows が通さない、など)。そのときは False。
+    """
+    if not python or not os.path.isfile(python):
+        return False
+    try:
+        result = subprocess.run(
+            [python, "-c", "import pydtcpip"], capture_output=True, timeout=60,
+            creationflags=subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0,
+        )
+        return result.returncode == 0
+    except Exception:
+        return False
+
+
 def extract_diga_helper() -> str:
     """埋め込みヘルパーを一時ファイルへ書き出して、そのパスを返す"""
     fd, path = tempfile.mkstemp(prefix="diga_helper_", suffix=".py")
@@ -1409,7 +1426,9 @@ class DigaWindow(tk.Toplevel):
     def _init_helper(self):
         def worker():
             python = find_diga_helper_python()
-            if python:
+            if python and not diga_helper_python_works(python):
+                self.queue.put(("helper_broken", python))
+            elif python:
                 self.queue.put(("helper_ready", python, extract_diga_helper()))
             else:
                 self.queue.put(("helper_missing",))
@@ -2073,6 +2092,16 @@ class DigaWindow(tk.Toplevel):
                 if kind == "helper_ready":
                     self.helper_python, self.helper_path = item[1], item[2]
                     self._set_status("準備ができました。「レコーダーを探す」を押してください。")
+                elif kind == "helper_broken":
+                    self._set_status("pydtcpip の実行環境が壊れています")
+                    messagebox.showerror(
+                        "pydtcpip を動かせません",
+                        "pydtcpip は入っていますが、動かせませんでした。\n"
+                        f"({item[1]})\n\n"
+                        "「プラグイン環境セットアップ」を開き、「不足しているものを入れる」で\n"
+                        "入れ直してから、この画面を開き直してください。",
+                        parent=self,
+                    )
                 elif kind == "helper_missing":
                     self._set_status("pydtcpip の実行環境が見つかりません")
                     messagebox.showerror(
@@ -2295,6 +2324,14 @@ def _setup_check_uv() -> dict:
 
 def _setup_check_pydtcpip() -> dict:
     python = find_diga_helper_python()
+    if python and not diga_helper_python_works(python):
+        # ファイルはあるが動かない。「導入済み」とは出さず、入れ直せるようにする
+        return {
+            "key": "pydtcpip", "name": "pydtcpip (レコーダー取得)", "state": "missing",
+            "status": "壊れています (入れ直せます)",
+            "detail": f"{python} を動かせません。「不足しているものを入れる」で入れ直します",
+            "auto": True,
+        }
     if python:
         version = _setup_run_text(
             [python, "-c", "import importlib.metadata as m; print(m.version('pydtcpip'))"],
@@ -2574,13 +2611,57 @@ def _setup_install_uv(log, holder) -> None:
         raise RuntimeError(f"uv を入れられませんでした (終了コード {code})")
 
 
+def _setup_step(cmd, log, holder) -> int:
+    """コマンドを1つ動かす。「中止」が押されていたら、次へ進まずに止める"""
+    if holder.get("stop"):
+        raise _SetupCancelled()
+    code = _setup_stream(cmd, log, holder)
+    if holder.get("stop"):
+        raise _SetupCancelled()
+    return code
+
+
+def _setup_pydtcpip_ok() -> bool:
+    return diga_helper_python_works(find_diga_helper_python())
+
+
+def _setup_reinstall_pydtcpip(uv: str, log, holder) -> int:
+    """pydtcpip を、登録ごと入れ直す。だめなら、土台の Python を変えて試す。最後の終了コードを返す
+
+      1) そのまま入れ直す
+      2) uv の管理する Python 3.13 を入れ直してから、もう一度
+      3) この PC にある Python 3.13 以上(アプリに同梱のものを含む)を土台にして、もう一度
+    """
+    log("uv tool install pydtcpip --force を実行します (数分かかることがあります)...")
+    code = _setup_step([uv, "tool", "install", "pydtcpip", "--force"], log, holder)
+    if code == 0 and _setup_pydtcpip_ok():
+        return 0
+    log("入れ直せなかったため、uv の管理する Python 3.13 を入れ直してから、もう一度試します...")
+    _setup_step([uv, "python", "install", "3.13", "--reinstall"], log, holder)
+    code = _setup_step([uv, "tool", "install", "pydtcpip", "--force"], log, holder)
+    if code == 0 and _setup_pydtcpip_ok():
+        return 0
+    base = find_python313_for_tools()["path"]
+    if base:
+        log(f"まだ入れられないため、この PC の Python を土台にして試します: {base}")
+        log("(この Python を消したり入れ替えたりしたときは、もう一度ここから入れ直してください)")
+        code = _setup_step([uv, "tool", "install", "pydtcpip", "--force", "--python", base], log, holder)
+        if code == 0 and _setup_pydtcpip_ok():
+            return 0
+    return code or 1
+
+
 def _setup_install_pydtcpip(log, holder) -> None:
     uv = _diga_uv_executable()
     if not uv:
         raise RuntimeError("uv が無いため、pydtcpip を入れられません")
-    log("uv tool install pydtcpip を実行します (Python の用意を含め、数分かかることがあります)...")
-    code = _setup_stream([uv, "tool", "install", "pydtcpip"], log, holder)
-    if code != 0 or not find_diga_helper_python():
+    if find_diga_helper_python() is None:
+        log("uv tool install pydtcpip を実行します (Python の用意を含め、数分かかることがあります)...")
+        code = _setup_step([uv, "tool", "install", "pydtcpip"], log, holder)
+        if code == 0 and _setup_pydtcpip_ok():
+            return
+    code = _setup_reinstall_pydtcpip(uv, log, holder)
+    if code != 0:
         raise RuntimeError(f"pydtcpip を入れられませんでした (終了コード {code})")
 
 
@@ -2589,13 +2670,14 @@ def _setup_upgrade_pydtcpip(log, holder) -> None:
     if not uv:
         raise RuntimeError("uv が見つかりません")
     log("uv tool upgrade pydtcpip を実行します...")
-    code = _setup_stream([uv, "tool", "upgrade", "pydtcpip"], log, holder)
+    code = _setup_step([uv, "tool", "upgrade", "pydtcpip"], log, holder)
+    if code == 0 and _setup_pydtcpip_ok():
+        return
+    # フォルダはあるのに uv の管理表に載っていない(登録が欠けている)・土台の Python が壊れている、
+    # などで更新できないときは、登録ごと入れ直す(中身は最新になる)
+    log("更新できなかったため、入れ直します...")
+    code = _setup_reinstall_pydtcpip(uv, log, holder)
     if code != 0:
-        # フォルダはあるのに uv の管理表に載っていない(登録が欠けている)と、更新は断られる。
-        # そのときは、登録ごと入れ直す(中身は最新になる)
-        log("更新できなかったため、uv tool install pydtcpip --force で入れ直します...")
-        code = _setup_stream([uv, "tool", "install", "pydtcpip", "--force"], log, holder)
-    if code != 0 or not find_diga_helper_python():
         raise RuntimeError(f"pydtcpip を更新できませんでした (終了コード {code})")
 
 
@@ -2760,6 +2842,7 @@ class DigaSetupWindow(tk.Toplevel):
     def _run_job(self, mode: str):
         self._set_busy(True)
         self.stop_requested = False
+        self._holder["stop"] = False
         self.status_var.set("入れています..." if mode == "install" else "更新しています...")
 
         def worker():
@@ -2792,6 +2875,7 @@ class DigaSetupWindow(tk.Toplevel):
 
     def _cancel(self):
         self.stop_requested = True
+        self._holder["stop"] = True      # 動かしている途中の手順のあとに、次の手順へ進まないようにする
         proc = self._holder.get("proc")
         if proc is not None:
             _kill_process_tree(proc)
