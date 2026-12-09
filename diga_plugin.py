@@ -27,7 +27,7 @@ from tkinter import filedialog, messagebox, ttk
 from typing import Dict, List, Optional, Tuple
 
 PLUGIN_API_VERSION = 1
-PLUGIN_VERSION = "2026.12.09.3"   # 自動更新の一覧(plugins.json)が見る版。中身を変えたら上げる
+PLUGIN_VERSION = "2026.12.09.4"   # 自動更新の一覧(plugins.json)が見る版。中身を変えたら上げる
 
 NO_PROGRAM_INFO = "(番組情報を取得できませんでした)"
 
@@ -775,16 +775,27 @@ def diga_helper_python_works(python: Optional[str]) -> bool:
     ファイルがあっても、土台の Python が壊れている・消えていると動かない
     (uv の管理する Python を Windows が通さない、など)。そのときは False。
     """
+    return diga_helper_python_error(python) == ""
+
+
+def diga_helper_python_error(python: Optional[str]) -> str:
+    """見つけた Python で pydtcpip を読みこんでみて、だめだった理由を返す。動けば空文字。"""
     if not python or not os.path.isfile(python):
-        return False
+        return "Python のファイルがありません"
     try:
         result = subprocess.run(
-            [python, "-c", "import pydtcpip"], capture_output=True, timeout=60,
+            [python, "-c", "import pydtcpip"], capture_output=True, timeout=120,
             creationflags=subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0,
         )
-        return result.returncode == 0
-    except Exception:
-        return False
+    except subprocess.TimeoutExpired:
+        return "2分待っても応答がありませんでした"
+    except Exception as e:
+        return f"起動できませんでした ({type(e).__name__}: {e})"
+    if result.returncode == 0:
+        return ""
+    text = (result.stderr or b"").decode("utf-8", errors="replace").strip() or (result.stdout or b"").decode("utf-8", errors="replace").strip()
+    last = text.splitlines()[-1].strip() if text else ""
+    return (last or "理由は出力されませんでした")[:300] + f" (終了コード {result.returncode})"
 
 
 def extract_diga_helper() -> str:
@@ -1426,8 +1437,9 @@ class DigaWindow(tk.Toplevel):
     def _init_helper(self):
         def worker():
             python = find_diga_helper_python()
-            if python and not diga_helper_python_works(python):
-                self.queue.put(("helper_broken", python))
+            reason = diga_helper_python_error(python) if python else ""
+            if python and reason:
+                self.queue.put(("helper_broken", python, reason))
             elif python:
                 self.queue.put(("helper_ready", python, extract_diga_helper()))
             else:
@@ -1462,8 +1474,13 @@ class DigaWindow(tk.Toplevel):
         if self.busy or self.downloading:
             return
         if not self.helper_python:
+            problem = getattr(self, "_helper_problem", "")
             messagebox.showerror(
-                "エラー", "pydtcpip の実行環境が見つかっていないため、まだ探せません。", parent=self
+                "エラー",
+                ("pydtcpip の実行環境が壊れているため、探せません。\n理由: " + problem + "\n\n"
+                 "「プラグイン環境セットアップ」の「不足しているものを入れる」で入れ直してください。")
+                if problem else "pydtcpip の実行環境が見つかっていないため、まだ探せません。",
+                parent=self,
             )
             return
         self.busy = True
@@ -2093,11 +2110,13 @@ class DigaWindow(tk.Toplevel):
                     self.helper_python, self.helper_path = item[1], item[2]
                     self._set_status("準備ができました。「レコーダーを探す」を押してください。")
                 elif kind == "helper_broken":
-                    self._set_status("pydtcpip の実行環境が壊れています")
+                    self._helper_problem = item[2]
+                    self._set_status(f"pydtcpip の実行環境が壊れています: {item[2]}")
+                    self.host.log(f"[レコーダー取得] pydtcpip を動かせません: {item[1]} / {item[2]}")
                     messagebox.showerror(
                         "pydtcpip を動かせません",
                         "pydtcpip は入っていますが、動かせませんでした。\n"
-                        f"({item[1]})\n\n"
+                        f"場所: {item[1]}\n理由: {item[2]}\n\n"
                         "「プラグイン環境セットアップ」を開き、「不足しているものを入れる」で\n"
                         "入れ直してから、この画面を開き直してください。",
                         parent=self,
@@ -2324,12 +2343,13 @@ def _setup_check_uv() -> dict:
 
 def _setup_check_pydtcpip() -> dict:
     python = find_diga_helper_python()
-    if python and not diga_helper_python_works(python):
+    reason = diga_helper_python_error(python) if python else ""
+    if python and reason:
         # ファイルはあるが動かない。「導入済み」とは出さず、入れ直せるようにする
         return {
             "key": "pydtcpip", "name": "pydtcpip (レコーダー取得)", "state": "missing",
             "status": "壊れています (入れ直せます)",
-            "detail": f"{python} を動かせません。「不足しているものを入れる」で入れ直します",
+            "detail": f"理由: {reason} / {python}",
             "auto": True,
         }
     if python:

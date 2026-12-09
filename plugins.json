@@ -80,9 +80,9 @@
     {
       "file": "diga_plugin.py",
       "title": "レコーダーから取得",
-      "version": "2026.12.09.3",
-      "sha256": "7133a43adbd51103d393893ece8eade8557abe55f40c49bbfe7f5e146075b7bb",
-      "notes": "pydtcpip が入っていても動かないときは「壊れています」と出し、入れ直せるようにしました(土台の Python が壊れているときは、別の Python で試します)。中止を押したあとに入れ直しが始まる不具合を直しました"
+      "version": "2026.12.09.4",
+      "sha256": "2a9d65459dd5a9a6796b07daa366b45ea714eadd9abbbcecdde502bacb95273a",
+      "notes": "pydtcpip を動かせないとき、その理由を画面とログに出すようにしました"
     },
     {
       "file": "diga_keyregen_plugin.py",
