@@ -60,55 +60,137 @@ def _venv_python(venv_dir: str) -> str:
     return os.path.join(venv_dir, "bin", "python")
 
 
-def _find_python_313() -> str:
-    """Python 3.13以上を探す。ホストが古い場合はWindows pyランチャーも確認する。"""
-    if sys.version_info >= (3, 13):
-        return sys.executable
+# ==== Python 3.13 以上の探し方 (共通) ここから ====================================
+# diga_plugin(環境セットアップ画面)と diga_keyregen_plugin(実際に環境を作る側)に、
+# 同じ中身を置いています。直すときは、両方を同じにしてください。
+#
+# 「見つかった」とするのは、3.13 以上で、しかも仮想環境(venv)を作れる Python だけです。
+# インストーラー版(exe 版)に同梱の Python は、軽くするために ensurepip などを抜いてあり、
+# 3.13 以上でも環境作りには使えないので、ここでは選びません。
+_PY313_PROBE = (
+    "import sys, os, importlib.util as u\n"
+    "full = all(u.find_spec(m) is not None for m in ('venv', 'ensurepip'))\n"
+    "if full and os.name == 'nt':\n"
+    "    import venv\n"
+    "    full = os.path.isdir(os.path.join(os.path.dirname(venv.__file__), 'scripts', 'nt'))\n"
+    "print('%d.%d' % sys.version_info[:2])\n"
+    "print(sys.executable)\n"
+    "print(1 if full else 0)\n"
+)
 
+
+def _py313_run(cmd, timeout=15.0) -> str:
+    try:
+        result = subprocess.run(
+            cmd, capture_output=True, timeout=timeout,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        if result.returncode != 0:
+            return ""
+        return result.stdout.decode("utf-8", errors="replace").strip()
+    except Exception:
+        return ""
+
+
+def _py313_uv() -> str:
+    cand = os.path.join(os.path.expanduser("~"), ".local", "bin", "uv.exe")
+    if os.path.isfile(cand):
+        return cand
+    return shutil.which("uv") or shutil.which("uv.exe") or ""
+
+
+def _py313_console_exe(path: str) -> str:
+    """pythonw.exe なら、となりの python.exe に読みかえる(裏で動かして結果を受け取るため)"""
+    folder, name = os.path.split(path or "")
+    if name.lower() == "pythonw.exe":
+        other = os.path.join(folder, "python.exe")
+        if os.path.isfile(other):
+            return other
+    return path or ""
+
+
+def _py313_probe(exe: str):
+    """その Python を実際に動かして確かめる。動かなければ None"""
+    exe = _py313_console_exe(exe)
+    if not exe or not os.path.isfile(exe):
+        return None
+    if "windowsapps" in exe.lower():
+        return None  # Microsoft Store の入口(中身が無いことがある)は対象にしない
+    lines = _py313_run([exe, "-c", _PY313_PROBE]).splitlines()
+    if len(lines) < 3:
+        return None
+    try:
+        version = tuple(int(x) for x in lines[0].strip().split(".")[:2])
+    except ValueError:
+        return None
+    return {"path": lines[1].strip() or exe, "version": version, "full": lines[2].strip() == "1"}
+
+
+def _py313_candidates():
+    """(見つけた場所の名前, パス) を、試す順に返す"""
+    found = []
+    found.append(("アプリを動かしている Python", sys.executable or ""))
+    uv = _py313_uv()
+    if uv:
+        out = _py313_run([uv, "python", "find", ">=3.13"], timeout=20)
+        if out:
+            found.append(("uv が見つけた Python", out.splitlines()[-1].strip()))
     if sys.platform == "win32":
         launcher = shutil.which("py") or shutil.which("py.exe")
         if launcher:
-            try:
-                result = subprocess.run(
-                    [launcher, "-3.13", "-c", "import sys; print(sys.executable)"],
-                    capture_output=True,
-                    text=True,
-                    encoding="utf-8",
-                    errors="replace",
-                    timeout=15,
-                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-                )
-                candidate = result.stdout.strip().splitlines()[-1] if result.returncode == 0 and result.stdout.strip() else ""
-                if candidate and os.path.isfile(candidate):
-                    return candidate
-            except (OSError, subprocess.SubprocessError, IndexError):
-                pass
+            for flag in ("-3", "-3.13"):
+                out = _py313_run([launcher, flag, "-c", "import sys; print(sys.executable)"])
+                if out:
+                    found.append(("py ランチャー", out.splitlines()[-1].strip()))
+    for command in ("python", "python3", "python3.13"):
+        path = shutil.which(command)
+        if path:
+            found.append(("PATH", path))
+    if sys.platform == "win32":
+        import glob
+        roots = [
+            os.path.join(os.environ.get("LOCALAPPDATA") or "", "Programs", "Python"),
+            os.environ.get("ProgramFiles") or "",
+        ]
+        for root in roots:
+            if root:
+                for path in sorted(glob.glob(os.path.join(root, "Python3*", "python.exe")), reverse=True):
+                    found.append(("ふつうのインストール先", path))
+    return found
 
-    for command in ("python3.13", "python3.13.exe", "python3"):
-        candidate = shutil.which(command)
-        if not candidate:
+
+def find_python313_for_tools() -> dict:
+    """鍵ツールの環境作りに使える Python 3.13 以上を探す。
+
+    返すもの: {"path": 見つかったパス(無ければ ""), "source": 見つけた場所の名前,
+               "version": "3.13" など, "skipped": [使えなかった候補の説明, ...], "uv": uv のパス(無ければ "")}
+    """
+    result = {"path": "", "source": "", "version": "", "skipped": [], "uv": _py313_uv()}
+    seen = set()
+    for source, path in _py313_candidates():
+        key = os.path.normcase(os.path.abspath(_py313_console_exe(path))) if path else ""
+        if not key or key in seen:
             continue
-        try:
-            result = subprocess.run(
-                [candidate, "-c", "import sys; print('%d.%d' % sys.version_info[:2])"],
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=10,
-                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-            )
-            version = tuple(int(x) for x in result.stdout.strip().split(".")[:2])
-            if result.returncode == 0 and version >= (3, 13):
-                return candidate
-        except (OSError, subprocess.SubprocessError, ValueError):
-            pass
+        seen.add(key)
+        info = _py313_probe(path)
+        if info is None:
+            continue
+        label = "%d.%d" % info["version"]
+        if info["version"] < (3, 13):
+            result["skipped"].append(f"{info['path']} ({label}: 3.13 より古い)")
+            continue
+        if not info["full"]:
+            result["skipped"].append(f"{info['path']} ({label}: 環境作りの部品が入っていない)")
+            continue
+        result.update(path=info["path"], source=source, version=label)
+        return result
+    return result
+# ==== Python 3.13 以上の探し方 (共通) ここまで ====================================
 
-    raise RuntimeError(
-        f"資格情報生成にはPython 3.13以上が必要です。現在のアプリ内Pythonは"
-        f"{sys.version_info.major}.{sys.version_info.minor}です。\n"
-        "Python 3.13以上をインストールしてから再試行してください。"
-    )
+
+def _find_python_313() -> str:
+    """環境作りに使える Python 3.13 以上を返す。無ければ ""(そのときは uv に用意してもらう)"""
+    return find_python313_for_tools()["path"]
 
 
 def _run_command(command, *, timeout=900):
@@ -128,16 +210,51 @@ def _run_command(command, *, timeout=900):
     return result
 
 
+def _venv_is_broken(python_exe: str) -> bool:
+    """作りかけで止まった環境(pip も ensurepip も無く、直しようがない)かどうか"""
+    for module in ("pip", "ensurepip"):
+        check = subprocess.run(
+            [python_exe, "-c", f"import {module}"],
+            capture_output=True, timeout=60,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        if check.returncode == 0:
+            return False
+    return True
+
+
 def _ensure_keyregen_environment(progress) -> str:
     """専用venvを作成し、依存関係がなければpipで導入してPython実行パスを返す。"""
     venv_dir = _keyregen_root()
     python_exe = _venv_python(venv_dir)
     os.makedirs(os.path.dirname(venv_dir), exist_ok=True)
 
+    # 以前、環境作りに使えない Python(インストーラー版に同梱のもの)で作りかけて止まった環境は、作り直す
+    if os.path.isfile(python_exe):
+        try:
+            broken = _venv_is_broken(python_exe)
+        except (OSError, subprocess.SubprocessError):
+            broken = True
+        if broken:
+            progress("作りかけの環境が残っていたため、作り直します…")
+            shutil.rmtree(venv_dir, ignore_errors=True)
+
     if not os.path.isfile(python_exe):
         progress("Python 3.13以上の仮想環境を作成しています…")
         base_python = _find_python_313()
-        _run_command([base_python, "-m", "venv", venv_dir], timeout=180)
+        uv = _py313_uv()
+        if base_python:
+            _run_command([base_python, "-m", "venv", venv_dir], timeout=180)
+        elif uv:
+            # 使える Python がこの PC に無いときは、uv に Python 3.13 ごと用意してもらう
+            progress("uv で Python 3.13 を用意しています(数分かかることがあります)…")
+            _run_command([uv, "venv", "--python", "3.13", "--seed", venv_dir], timeout=900)
+        else:
+            raise RuntimeError(
+                "資格情報生成には、環境を作れる Python 3.13 以上が必要です。\n"
+                "アプリに同梱の Python は、環境作りには使えません。\n"
+                "「プラグイン環境セットアップ」で uv を入れるか、Python 3.13 以上をインストールしてから再試行してください。"
+            )
         if not os.path.isfile(python_exe):
             raise RuntimeError("仮想環境の作成後にPython実行ファイルが見つかりません。")
 

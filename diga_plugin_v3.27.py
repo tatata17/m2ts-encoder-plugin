@@ -2313,51 +2313,161 @@ def _setup_check_pydtcpip() -> dict:
     }
 
 
-def _setup_find_python313() -> Optional[str]:
-    """Python 3.13 以上を探す (再生成プラグイン v1.1 と同じ順序)"""
-    if sys.version_info >= (3, 13):
-        return sys.executable
+# ==== Python 3.13 以上の探し方 (共通) ここから ====================================
+# diga_plugin(環境セットアップ画面)と diga_keyregen_plugin(実際に環境を作る側)に、
+# 同じ中身を置いています。直すときは、両方を同じにしてください。
+#
+# 「見つかった」とするのは、3.13 以上で、しかも仮想環境(venv)を作れる Python だけです。
+# インストーラー版(exe 版)に同梱の Python は、軽くするために ensurepip などを抜いてあり、
+# 3.13 以上でも環境作りには使えないので、ここでは選びません。
+_PY313_PROBE = (
+    "import sys, os, importlib.util as u\n"
+    "full = all(u.find_spec(m) is not None for m in ('venv', 'ensurepip'))\n"
+    "if full and os.name == 'nt':\n"
+    "    import venv\n"
+    "    full = os.path.isdir(os.path.join(os.path.dirname(venv.__file__), 'scripts', 'nt'))\n"
+    "print('%d.%d' % sys.version_info[:2])\n"
+    "print(sys.executable)\n"
+    "print(1 if full else 0)\n"
+)
+
+
+def _py313_run(cmd, timeout=15.0) -> str:
+    try:
+        result = subprocess.run(
+            cmd, capture_output=True, timeout=timeout,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        if result.returncode != 0:
+            return ""
+        return result.stdout.decode("utf-8", errors="replace").strip()
+    except Exception:
+        return ""
+
+
+def _py313_uv() -> str:
+    cand = os.path.join(os.path.expanduser("~"), ".local", "bin", "uv.exe")
+    if os.path.isfile(cand):
+        return cand
+    return shutil.which("uv") or shutil.which("uv.exe") or ""
+
+
+def _py313_console_exe(path: str) -> str:
+    """pythonw.exe なら、となりの python.exe に読みかえる(裏で動かして結果を受け取るため)"""
+    folder, name = os.path.split(path or "")
+    if name.lower() == "pythonw.exe":
+        other = os.path.join(folder, "python.exe")
+        if os.path.isfile(other):
+            return other
+    return path or ""
+
+
+def _py313_probe(exe: str):
+    """その Python を実際に動かして確かめる。動かなければ None"""
+    exe = _py313_console_exe(exe)
+    if not exe or not os.path.isfile(exe):
+        return None
+    if "windowsapps" in exe.lower():
+        return None  # Microsoft Store の入口(中身が無いことがある)は対象にしない
+    lines = _py313_run([exe, "-c", _PY313_PROBE]).splitlines()
+    if len(lines) < 3:
+        return None
+    try:
+        version = tuple(int(x) for x in lines[0].strip().split(".")[:2])
+    except ValueError:
+        return None
+    return {"path": lines[1].strip() or exe, "version": version, "full": lines[2].strip() == "1"}
+
+
+def _py313_candidates():
+    """(見つけた場所の名前, パス) を、試す順に返す"""
+    found = []
+    found.append(("アプリを動かしている Python", sys.executable or ""))
+    uv = _py313_uv()
+    if uv:
+        out = _py313_run([uv, "python", "find", ">=3.13"], timeout=20)
+        if out:
+            found.append(("uv が見つけた Python", out.splitlines()[-1].strip()))
     if sys.platform == "win32":
         launcher = shutil.which("py") or shutil.which("py.exe")
         if launcher:
-            out = _setup_run_text(
-                [launcher, "-3.13", "-c", "import sys; print(sys.executable)"],
-                timeout=15,
-            )
-            lines = out.splitlines()
-            if lines and lines[-1].strip() and os.path.isfile(lines[-1].strip()):
-                return lines[-1].strip()
-    for command in ("python3.13", "python3.13.exe", "python3"):
-        candidate = shutil.which(command)
-        if not candidate:
+            for flag in ("-3", "-3.13"):
+                out = _py313_run([launcher, flag, "-c", "import sys; print(sys.executable)"])
+                if out:
+                    found.append(("py ランチャー", out.splitlines()[-1].strip()))
+    for command in ("python", "python3", "python3.13"):
+        path = shutil.which(command)
+        if path:
+            found.append(("PATH", path))
+    if sys.platform == "win32":
+        import glob
+        roots = [
+            os.path.join(os.environ.get("LOCALAPPDATA") or "", "Programs", "Python"),
+            os.environ.get("ProgramFiles") or "",
+        ]
+        for root in roots:
+            if root:
+                for path in sorted(glob.glob(os.path.join(root, "Python3*", "python.exe")), reverse=True):
+                    found.append(("ふつうのインストール先", path))
+    return found
+
+
+def find_python313_for_tools() -> dict:
+    """鍵ツールの環境作りに使える Python 3.13 以上を探す。
+
+    返すもの: {"path": 見つかったパス(無ければ ""), "source": 見つけた場所の名前,
+               "version": "3.13" など, "skipped": [使えなかった候補の説明, ...], "uv": uv のパス(無ければ "")}
+    """
+    result = {"path": "", "source": "", "version": "", "skipped": [], "uv": _py313_uv()}
+    seen = set()
+    for source, path in _py313_candidates():
+        key = os.path.normcase(os.path.abspath(_py313_console_exe(path))) if path else ""
+        if not key or key in seen:
             continue
-        out = _setup_run_text(
-            [candidate, "-c", "import sys; print('%d.%d' % sys.version_info[:2])"],
-            timeout=10,
-        )
-        try:
-            version = tuple(int(x) for x in out.split(".")[:2])
-        except ValueError:
+        seen.add(key)
+        info = _py313_probe(path)
+        if info is None:
             continue
-        if version >= (3, 13):
-            return candidate
-    return None
+        label = "%d.%d" % info["version"]
+        if info["version"] < (3, 13):
+            result["skipped"].append(f"{info['path']} ({label}: 3.13 より古い)")
+            continue
+        if not info["full"]:
+            result["skipped"].append(f"{info['path']} ({label}: 環境作りの部品が入っていない)")
+            continue
+        result.update(path=info["path"], source=source, version=label)
+        return result
+    return result
+# ==== Python 3.13 以上の探し方 (共通) ここまで ====================================
+
+
+def _setup_find_python313() -> Optional[str]:
+    """鍵ツールの環境作りに使える Python 3.13 以上を探す (再生成プラグインと同じ探し方)"""
+    return find_python313_for_tools()["path"] or None
 
 
 def _setup_check_python313() -> dict:
-    found = _setup_find_python313()
-    app_version = f"{sys.version_info.major}.{sys.version_info.minor}"
-    if found:
+    found = find_python313_for_tools()
+    name = "Python 3.13 以上 (鍵ツール用)"
+    skipped = (" / 使えなかったもの: " + "、".join(found["skipped"])) if found["skipped"] else ""
+    if found["path"]:
         return {
-            "key": "python313", "name": "Python 3.13 以上 (鍵ツール用)", "state": "ok",
+            "key": "python313", "name": name, "state": "ok",
             "status": "あります",
-            "detail": found,
+            "detail": f"{found['path']} / Python {found['version']} ({found['source']})",
+            "auto": False,
+        }
+    if found["uv"]:
+        return {
+            "key": "python313", "name": name, "state": "info",
+            "status": "uv が用意します (表示のみ)",
+            "detail": "再生成プラグインの初回実行時に、uv が Python 3.13 を用意します" + skipped,
             "auto": False,
         }
     return {
-        "key": "python313", "name": "Python 3.13 以上 (鍵ツール用)", "state": "info",
+        "key": "python313", "name": name, "state": "info",
         "status": "見つかりません (表示のみ)",
-        "detail": f"アプリの Python は {app_version} です。再生成プラグインの初回実行時に必要になります",
+        "detail": "Python 3.13 以上か uv を入れると、再生成プラグインが使えます" + skipped,
         "auto": False,
     }
 
@@ -2480,6 +2590,11 @@ def _setup_upgrade_pydtcpip(log, holder) -> None:
     log("uv tool upgrade pydtcpip を実行します...")
     code = _setup_stream([uv, "tool", "upgrade", "pydtcpip"], log, holder)
     if code != 0:
+        # フォルダはあるのに uv の管理表に載っていない(登録が欠けている)と、更新は断られる。
+        # そのときは、登録ごと入れ直す(中身は最新になる)
+        log("更新できなかったため、uv tool install pydtcpip --force で入れ直します...")
+        code = _setup_stream([uv, "tool", "install", "pydtcpip", "--force"], log, holder)
+    if code != 0 or not find_diga_helper_python():
         raise RuntimeError(f"pydtcpip を更新できませんでした (終了コード {code})")
 
 
