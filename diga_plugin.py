@@ -27,7 +27,7 @@ from tkinter import filedialog, messagebox, ttk
 from typing import Dict, List, Optional, Tuple
 
 PLUGIN_API_VERSION = 1
-PLUGIN_VERSION = "2026.12.09.6"   # 自動更新の一覧(plugins.json)が見る版。中身を変えたら上げる
+PLUGIN_VERSION = "2026.12.11.1"   # 自動更新の一覧(plugins.json)が見る版。中身を変えたら上げる
 
 NO_PROGRAM_INFO = "(番組情報を取得できませんでした)"
 
@@ -2764,6 +2764,96 @@ def _setup_upgrade_pydtcpip(log, holder) -> None:
         raise RuntimeError(f"pydtcpip を更新できませんでした (終了コード {code})")
 
 
+# ---------------------------------------------------------------------------
+# pydtcpip まわりのバックアップ (2026.12.11.1)
+# 中身は読まずに、ファイルをそのまま zip に入れるだけ。元の場所には何もしない。
+# ---------------------------------------------------------------------------
+_BACKUP_SKIP_DIRS = {"__pycache__"}
+
+
+def _backup_sources(app=None) -> List[Tuple[str, str, str]]:
+    """バックアップする場所の一覧。(zip の中のフォルダ名, 元の場所, 説明)"""
+    appdata = os.environ.get("APPDATA") or os.path.expanduser("~")
+    sources = [("1_鍵などのフォルダ", os.path.join(appdata, "pydtcpip"),
+                "pydtcpip の鍵(credentials.env)などのフォルダ")]
+    tool = ""
+    uv = _diga_uv_executable()
+    if uv:
+        out = _setup_run_text([uv, "tool", "dir"], timeout=15)
+        if out and out.splitlines()[0].strip():
+            tool = os.path.join(out.splitlines()[0].strip(), "pydtcpip")
+    if not tool or not os.path.isdir(tool):
+        for base in (os.environ.get("APPDATA") or "", os.environ.get("LOCALAPPDATA") or ""):
+            cand = os.path.join(base, "uv", "tools", "pydtcpip") if base else ""
+            if cand and os.path.isdir(cand):
+                tool = cand
+                break
+    sources.append(("2_実行環境", tool, "pydtcpip の実行環境(uv の tools\\pydtcpip)"))
+    # 録画便の PC 受信を m2ts-encoder の中で動かしている場合の、読み込んだ鍵
+    home = ""
+    try:
+        home = str((getattr(app, "settings", {}) or {}).get("plugin_remote_rokuga_home", "") or "")
+    except Exception:
+        home = ""
+    home = home or os.path.join(os.path.dirname(os.path.abspath(__file__)), "rokuga_bin")
+    sources.append(("3_録画便が読み込んだ鍵", os.path.join(home, "rokuga_data", "pydtcpip"),
+                    "録画便の PC 受信で読み込んだ鍵"))
+    return sources
+
+
+def _backup_make_zip(zip_path: str, sources, log, stop=lambda: False) -> dict:
+    """sources を zip にまとめる。作りかけは「名前.part」に書き、終わったら本当の名前にする。
+
+    返すもの: {"files": 入れた数, "missing": 無かった場所の説明, "failed": 読めなかったファイル}
+    """
+    import zipfile
+    from datetime import datetime
+
+    result = {"files": 0, "missing": [], "failed": []}
+    part = zip_path + ".part"
+    notes = ["pydtcpip のバックアップ", f"作った日時: {datetime.now():%Y-%m-%d %H:%M}", ""]
+    try:
+        with zipfile.ZipFile(part, "w", zipfile.ZIP_DEFLATED) as zf:
+            for name, folder, label in sources:
+                if not folder or not os.path.isdir(folder):
+                    result["missing"].append(label)
+                    log(f"ありません(飛ばします): {label} {folder}")
+                    notes.append(f"{name}: (ありませんでした) {label} / {folder}")
+                    continue
+                log(f"まとめています: {label} {folder}")
+                count = 0
+                for root, dirs, files in os.walk(folder):
+                    dirs[:] = [d for d in dirs if d not in _BACKUP_SKIP_DIRS]
+                    for file in files:
+                        if stop():
+                            raise _SetupCancelled()
+                        path = os.path.join(root, file)
+                        arc = os.path.join(name, os.path.relpath(path, folder))
+                        try:
+                            zf.write(path, arc)
+                            count += 1
+                        except OSError as e:
+                            result["failed"].append(f"{path} ({e.strerror or e})")
+                result["files"] += count
+                notes.append(f"{name}: {label} / 元の場所: {folder} / {count} ファイル")
+            notes += [
+                "",
+                "戻すときは、それぞれのフォルダの中身を「元の場所」へコピーしてください。",
+                "2_実行環境 は、Python の場所が変わると動かないことがあります。そのときは、",
+                "「プラグイン環境セットアップ」の「不足しているものを入れる」で入れ直すほうが確実です。",
+                "このファイルには鍵が入っています。人に渡したり、公開の場所に置いたりしないでください。",
+            ]
+            zf.writestr("説明.txt", "\r\n".join(notes))
+        os.replace(part, zip_path)
+    except BaseException:
+        try:
+            os.remove(part)
+        except OSError:
+            pass
+        raise
+    return result
+
+
 class DigaSetupWindow(tk.Toplevel):
     """プラグイン環境セットアップの画面 (本体の環境セットアップとは別画面)"""
 
@@ -2809,6 +2899,8 @@ class DigaSetupWindow(tk.Toplevel):
         self.install_button.pack(side=tk.LEFT, padx=(6, 0))
         self.upgrade_button = ttk.Button(ops, text="pydtcpip を最新にする", command=self._upgrade)
         self.upgrade_button.pack(side=tk.LEFT, padx=(6, 0))
+        self.backup_button = ttk.Button(ops, text="バックアップを作る...", command=self._backup)
+        self.backup_button.pack(side=tk.LEFT, padx=(6, 0))
         self.cancel_button = ttk.Button(ops, text="中止", command=self._cancel)
         self.cancel_button.pack(side=tk.LEFT, padx=(6, 0))
         ttk.Button(ops, text="閉じる", command=self._close).pack(side=tk.RIGHT)
@@ -2838,7 +2930,7 @@ class DigaSetupWindow(tk.Toplevel):
     def _set_busy(self, busy: bool):
         self.busy = busy
         state = ["disabled"] if busy else ["!disabled"]
-        for button in (self.recheck_button, self.install_button, self.upgrade_button):
+        for button in (self.recheck_button, self.install_button, self.upgrade_button, self.backup_button):
             button.state(state)
         self.cancel_button.state(["!disabled"] if busy else ["disabled"])
         if busy:
@@ -2921,6 +3013,46 @@ class DigaSetupWindow(tk.Toplevel):
         if self.busy:
             return
         self._run_job("upgrade")
+
+    def _backup(self):
+        if self.busy:
+            return
+        from datetime import datetime
+
+        path = filedialog.asksaveasfilename(
+            parent=self,
+            title="pydtcpip のバックアップを保存する場所",
+            initialfile=f"pydtcpipバックアップ_{datetime.now():%Y%m%d-%H%M}.zip",
+            defaultextension=".zip",
+            filetypes=[("zip ファイル", "*.zip")],
+        )
+        if not path:
+            return
+        self._set_busy(True)
+        self.stop_requested = False
+        self.status_var.set("バックアップを作っています...")
+        sources = _backup_sources(self.app)
+
+        def worker():
+            try:
+                result = _backup_make_zip(path, sources, self._log, stop=lambda: self.stop_requested)
+                for line in result["failed"]:
+                    self._log(f"読めなかったファイル: {line}")
+                message = f"バックアップを作りました ({result['files']} ファイル)。\n{path}"
+                if result["missing"]:
+                    message += "\n\n無かったので入れていないもの: " + "、".join(result["missing"])
+                if result["failed"]:
+                    message += f"\n\n読めなかったファイルが {len(result['failed'])} 個あります(ログを見てください)"
+                message += "\n\nこのファイルには鍵が入っています。人に渡したり、公開の場所に置いたりしないでください。"
+                self._log(f"バックアップを作りました: {path}")
+                self.queue.put(("done", True, message))
+            except _SetupCancelled:
+                self.queue.put(("done", False, "中止しました。"))
+            except Exception as e:  # noqa: BLE001
+                self._log(f"失敗: {type(e).__name__}: {e}")
+                self.queue.put(("done", False, f"バックアップを作れませんでした。\n\n{type(e).__name__}: {e}"))
+
+        threading.Thread(target=worker, daemon=True).start()
 
     def _run_job(self, mode: str):
         self._set_busy(True)
