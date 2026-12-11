@@ -63,7 +63,7 @@ import zipfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 PLUGIN_API_VERSION = 1
-PLUGIN_VERSION = "2026.12.09.4"
+PLUGIN_VERSION = "2026.12.12.1"
 
 MENU_LABEL = "スマホから操作する..."
 LOG_PREFIX = "[スマホから操作] "
@@ -88,7 +88,8 @@ _NO_WINDOW = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
 ROKUGA_RELEASE_API = "https://api.github.com/repos/tatata17/Rokuga-Bin/releases/latest"
 ROKUGA_ASSET = "Rokuga-Bin-PC.zip"
 ROKUGA_MAIN = "diga_pc_receiver.pyw"
-ROKUGA_FILES = (ROKUGA_MAIN, "rokuga_core.py", "README.md", "requirements.txt")   # zip から取り出すのは、この名前のファイルだけ
+ROKUGA_FILES = (ROKUGA_MAIN, "rokuga_core.py", "README.md", "requirements.txt", "PYDTCPIP_LICENSE.txt")   # zip から取り出すのは、この名前のファイルだけ
+ROKUGA_PACKAGE = "pydtcpip"   # 録画便 0.6.9 から PC 用一式に同梱されている、取得に使うライブラリ(このフォルダごと置く)
 ROKUGA_FOLDER = "rokuga_bin"                                                    # プラグインフォルダの中に作る、置き場所
 ROKUGA_MODULE = "m2ts_remote_rokuga_receiver"
 ROKUGA_MAX_BYTES = 20 * 1024 * 1024
@@ -1162,12 +1163,24 @@ def rokuga_download(folder, fetch=None):
     except Exception as e:  # noqa: BLE001
         raise RokugaError(f"PC 用のファイルを取ってこられませんでした({type(e).__name__})") from None
     contents = {}
+    package = {}   # 同梱の pydtcpip(「pydtcpip/」より下の相対パス → 中身)
     for member in archive.infolist():
-        name = member.filename.replace("\\", "/").rsplit("/", 1)[-1]
-        if member.is_dir() or name not in ROKUGA_FILES or name in contents:
+        path = member.filename.replace("\\", "/")
+        name = path.rsplit("/", 1)[-1]
+        if member.is_dir():
             continue
         if member.file_size > 5 * 1024 * 1024:
             raise RokugaError("取ってきたファイルの大きさが、不自然です")
+        parts = [p for p in path.split("/") if p]
+        if ROKUGA_PACKAGE in parts:
+            # pydtcpip の中は、ふつうの .py だけを受け取る(「..」や隠しファイル、__pycache__ は捨てる)
+            rest = parts[parts.index(ROKUGA_PACKAGE) + 1:]
+            if (rest and rest[-1].endswith(".py") and ":" not in path and not path.startswith("/")
+                    and not any(p in ("..", ".", "__pycache__") or p.startswith(".") for p in rest)):
+                package.setdefault("/".join(rest), archive.read(member))
+            continue
+        if name not in ROKUGA_FILES or name in contents:
+            continue
         contents[name] = archive.read(member)
     if ROKUGA_MAIN not in contents:
         raise RokugaError("取ってきたファイルに、本体が入っていません")
@@ -1179,12 +1192,34 @@ def rokuga_download(folder, fetch=None):
                 raise RokugaError(f"取ってきたファイル({name})を、読みこめません") from None
     if "def build_panel" not in contents[ROKUGA_MAIN].decode("utf-8"):
         raise RokugaError("公開中の録画便が古く、この画面に組みこめません(0.6.5 から、組みこめます)")
+    if package:
+        if "__init__.py" not in package or len(package) > 400:
+            raise RokugaError("取ってきたファイルの pydtcpip が、そろっていません")
+        for relative, data in package.items():
+            try:
+                compile(data.decode("utf-8"), relative, "exec")
+            except (UnicodeDecodeError, SyntaxError, ValueError):
+                raise RokugaError(f"取ってきたファイル(pydtcpip/{relative})を、読みこめません") from None
     os.makedirs(folder, exist_ok=True)
     for name, data in contents.items():                 # まず全部を仮の名前で書き、そろってから入れかえる
         with open(os.path.join(folder, name + ".new"), "wb") as f:
             f.write(data)
+    staged = os.path.join(folder, ROKUGA_PACKAGE + ".new")
+    if package:
+        shutil.rmtree(staged, ignore_errors=True)
+        for relative, data in package.items():
+            out = os.path.join(staged, *relative.split("/"))
+            os.makedirs(os.path.dirname(out), exist_ok=True)
+            with open(out, "wb") as f:
+                f.write(data)
     for name in contents:
         os.replace(os.path.join(folder, name + ".new"), os.path.join(folder, name))
+    if package:
+        current, old = os.path.join(folder, ROKUGA_PACKAGE), os.path.join(folder, ROKUGA_PACKAGE + ".bak")
+        shutil.rmtree(old, ignore_errors=True)
+        if os.path.isdir(current):
+            os.replace(current, old)                    # 前の版は pydtcpip.bak に残す
+        os.replace(staged, current)
     return str(release.get("tag_name") or "")
 
 

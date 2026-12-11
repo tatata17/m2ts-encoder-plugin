@@ -73,16 +73,16 @@
     {
       "file": "remote_control_plugin.py",
       "title": "スマホから操作する",
-      "version": "2026.12.09.4",
-      "sha256": "5e8dc850ccbffc09dc332e69524a5c905637e9ef0f5097c326ec5c9c6cf9709e",
-      "notes": "待ちきれずに「できませんでした」と返した頼みが、あとから動いてしまうことがあるのを直しました。おかしな通信を断る確かめも足しました"
+      "version": "2026.12.12.1",
+      "sha256": "c6ccc916156116f4dca1a2bf12a55d628d75492607d546747689b1e3a513c7ce",
+      "notes": "録画便 0.6.9 から同梱される pydtcpip も、いっしょに取ってくるようにしました"
     },
     {
       "file": "diga_plugin.py",
       "title": "レコーダーから取得",
-      "version": "2026.12.11.1",
-      "sha256": "a68adc0ba7aee0a3bf4c6260407520aa23d31d02289596b91715b87991bcaa01",
-      "notes": "「プラグイン環境セットアップ」に「バックアップを作る」を足しました。pydtcpip の鍵のフォルダ・実行環境・録画便が読み込んだ鍵を、1つの zip にまとめて保存します"
+      "version": "2026.12.12.1",
+      "sha256": "abe100c50cfb6f929dc2a1fea1702a285458279dc558fff95a72acd52c5e69e3",
+      "notes": "pydtcpip(1.0.3)をこのプラグインに同梱しました。PyPI から消えていても、「不足しているものを入れる」で専用の環境を作れます。「pydtcpip を最新にする」は「pydtcpip を入れ直す」になりました"
     },
     {
       "file": "diga_keyregen_plugin.py",
