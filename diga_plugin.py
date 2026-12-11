@@ -27,7 +27,7 @@ from tkinter import filedialog, messagebox, ttk
 from typing import Dict, List, Optional, Tuple
 
 PLUGIN_API_VERSION = 1
-PLUGIN_VERSION = "2026.12.09.5"   # 自動更新の一覧(plugins.json)が見る版。中身を変えたら上げる
+PLUGIN_VERSION = "2026.12.09.6"   # 自動更新の一覧(plugins.json)が見る版。中身を変えたら上げる
 
 NO_PROGRAM_INFO = "(番組情報を取得できませんでした)"
 
@@ -973,6 +973,8 @@ class DigaWindow(tk.Toplevel):
         # ウィンドウとしてタスクバーのプレビューに並ぶ形にする (エクスプローラー式)。
 
         self.helper_python: Optional[str] = None
+        self._helper_checking = True        # 実行環境を確かめている途中(開いてすぐの数秒〜数十秒)
+        self._search_after_ready = False    # その途中で「探す」を押された(終わったら自動で探す)
         self.helper_path: Optional[str] = None
         self.servers: List[dict] = []
         self.current_location: Optional[str] = None
@@ -1371,7 +1373,10 @@ class DigaWindow(tk.Toplevel):
             return
         if not self.helper_python:
             messagebox.showerror(
-                "エラー", "pydtcpip の実行環境が見つかっていないため、まだ再生できません。", parent=self
+                "エラー",
+                "pydtcpip の実行環境を確かめている途中です。少し待ってから押してください。"
+                if self._helper_checking else "pydtcpip の実行環境が見つかっていないため、再生できません。",
+                parent=self,
             )
             return
         target = None
@@ -1491,6 +1496,12 @@ class DigaWindow(tk.Toplevel):
     # ------------------------------------------------------------------
     def _search_servers(self):
         if self.busy or self.downloading:
+            return
+        if not self.helper_python and self._helper_checking:
+            # 開いた直後は、pydtcpip が動くかを確かめている途中。終わったら自動で探す
+            self._search_after_ready = True
+            self._set_status("pydtcpip の実行環境を確かめています。終わったら、自動でレコーダーを探します")
+            self._start_anim()
             return
         if not self.helper_python:
             problem = getattr(self, "_helper_problem", "")
@@ -2151,9 +2162,16 @@ class DigaWindow(tk.Toplevel):
             while True:
                 item = self.queue.get_nowait()
                 kind = item[0]
+                if kind in ("helper_ready", "helper_broken", "helper_missing"):
+                    self._helper_checking = False
+                    if kind != "helper_ready":
+                        self._search_after_ready = False
                 if kind == "helper_ready":
                     self.helper_python, self.helper_path = item[1], item[2]
                     self._set_status("準備ができました。「レコーダーを探す」を押してください。")
+                    if self._search_after_ready:
+                        self._search_after_ready = False
+                        self._search_servers()
                 elif kind == "helper_broken":
                     self._helper_problem = item[2]
                     self._set_status(f"pydtcpip の実行環境が壊れています: {item[2]}")
