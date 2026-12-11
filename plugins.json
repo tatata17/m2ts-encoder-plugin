@@ -80,9 +80,9 @@
     {
       "file": "diga_plugin.py",
       "title": "レコーダーから取得",
-      "version": "2026.12.12.1",
-      "sha256": "abe100c50cfb6f929dc2a1fea1702a285458279dc558fff95a72acd52c5e69e3",
-      "notes": "pydtcpip(1.0.3)をこのプラグインに同梱しました。PyPI から消えていても、「不足しているものを入れる」で専用の環境を作れます。「pydtcpip を最新にする」は「pydtcpip を入れ直す」になりました"
+      "version": "2026.12.12.2",
+      "sha256": "922b59eafec8494be4fc1c70fa844618396d630df389be7dfb41af2f36ccb27f",
+      "notes": "同梱の pydtcpip が、鍵を元と同じ場所(%APPDATA%\\pydtcpip)から読むように直しました"
     },
     {
       "file": "diga_keyregen_plugin.py",
