@@ -80,9 +80,9 @@
     {
       "file": "diga_plugin.py",
       "title": "レコーダーから取得",
-      "version": "2026.12.12.2",
-      "sha256": "922b59eafec8494be4fc1c70fa844618396d630df389be7dfb41af2f36ccb27f",
-      "notes": "同梱の pydtcpip が、鍵を元と同じ場所(%APPDATA%\\pydtcpip)から読むように直しました"
+      "version": "2026.12.16.1",
+      "sha256": "a92d51d69e6757ae2df1d9b710c58bd96bbc25a87485a5725b7bdf8aa55ce417",
+      "notes": "取得済みの録画を見分けて、一覧に「✓ 取得済み」と出すようにしました。エンコード後に .ts を消していても、mkv/mp4 の名前で分かります。「全選択」は取得済みを飛ばし、取得済みを選んだときは確かめます"
     },
     {
       "file": "diga_keyregen_plugin.py",
