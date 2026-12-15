@@ -23,11 +23,12 @@ import tempfile
 import threading
 import time
 import tkinter as tk
+import unicodedata
 from tkinter import filedialog, messagebox, ttk
 from typing import Dict, List, Optional, Tuple
 
 PLUGIN_API_VERSION = 1
-PLUGIN_VERSION = "2026.12.12.2"   # 自動更新の一覧(plugins.json)が見る版。中身を変えたら上げる
+PLUGIN_VERSION = "2026.12.16.1"   # 自動更新の一覧(plugins.json)が見る版。中身を変えたら上げる
 
 NO_PROGRAM_INFO = "(番組情報を取得できませんでした)"
 
@@ -890,6 +891,136 @@ def _diga_parse_duration(text) -> float:
 DIGA_VERSION_LABEL = "3.27"  # 3.16/3.17 は GPT 側フォークの番号と重なるため欠番
 
 
+# ---------------------------------------------------------------------------
+# 取得済みの見分け (2026.12.16.1)
+# .ts をエンコード後に消しても同じ録画を取り直さないよう、次の3つで「取得済み」を見分ける。
+#   1) このプラグインの取得の記録(取得に成功した録画の ID)
+#   2) 保存先に残っている番組情報(.diga.json)の録画 ID
+#   3) 保存先(と仕分けフォルダ)にある .ts / エンコード後の mkv・mp4 の名前(本体の照らし合わせと同じそろえ方)
+# ---------------------------------------------------------------------------
+_FETCHED_LEDGER_NAME = "diga_fetched.json"
+_DIGA_DATE_TAIL = re.compile(r",(\d{8})(?:\(\d+\))?$")    # 「,20250305」「,20250305(2)」
+_DIGA_STAMP_TAIL = re.compile(r"_(\d{10,})(?:\(\d+\))?$")  # 日付の代わりに付いた「_1796751632884」など
+_DIGA_PUA = re.compile("[\ue000-\uf8ff]")                    # レコーダー独自の文字(外字)。照らし合わせではどの1文字とも合うものとする
+
+
+def _diga_normalize_name(name: str) -> str:
+    """本体の normalize_name と同じそろえ方(全角半角・🈑と[字]・長音と横棒・空白の違いを無視)"""
+    name = unicodedata.normalize("NFKC", name or "")
+    name = re.sub(r"[\[\]]", "", name)
+    name = re.sub(r"[\u2010-\u2015\u2212\u2500\u2501\-]", "ー", name)
+    name = re.sub(r"[\u301c\u3030]", "~", name)
+    name = re.sub(r'[\\`/:：;*＊?？$<＜>＞|｜"＼／”“＂]', "", name)
+    name = re.sub(r"[\s_]+", "", name)
+    return name.strip().lower()
+
+
+def _diga_split_stem(stem: str) -> Tuple[str, str]:
+    """「題名,YYYYMMDD」を (題名, 日付) に分ける。日付が無ければ ""。"""
+    m = _DIGA_DATE_TAIL.search(stem)
+    if m:
+        return stem[:m.start()], m.group(1)
+    m = _DIGA_STAMP_TAIL.search(stem)
+    if m:
+        return stem[:m.start()], ""
+    return re.sub(r"\(\d+\)$", "", stem), ""
+
+
+def _diga_ledger_path() -> str:
+    """取得の記録の置き場所(プラグインフォルダの1つ上、m2ts-encoder のデータフォルダ)"""
+    return os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), _FETCHED_LEDGER_NAME)
+
+
+def _diga_ledger_load() -> Dict[str, dict]:
+    try:
+        with open(_diga_ledger_path(), "r", encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def _diga_ledger_add(entry: dict, out_path: str) -> None:
+    """取得に成功した録画を記録する(録画の ID と題名で1件)"""
+    rid = str(entry.get("id") or "")
+    if not rid:
+        return
+    data = _diga_ledger_load()
+    data[f"{rid}|{entry.get('title') or ''}"] = {
+        "title": entry.get("title") or "", "date": entry.get("date") or "",
+        "file": os.path.basename(out_path), "saved_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+    }
+    path = _diga_ledger_path()
+    tmp = path + ".tmp"
+    try:
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, indent=1)
+        os.replace(tmp, path)
+    except OSError:
+        pass
+
+
+class _DigaFetchedIndex:
+    """保存先を一度だけ見て、「取得済み」かどうかを答える"""
+
+    def __init__(self, dest: str, extra_dirs: Optional[List[str]] = None):
+        self.keys = set(_diga_ledger_load().keys())
+        self.names: Dict[str, set] = {}      # そろえた題名 → 日付の集まり("" は日付不明)
+        self.patterns: List[Tuple["re.Pattern", str]] = []   # 外字を含む名前(どの1文字とも合う)
+        for folder in [dest] + list(extra_dirs or []):
+            try:
+                names = os.listdir(folder)
+            except OSError:
+                continue
+            for name in names:
+                lower = name.lower()
+                if lower.endswith(".diga.json"):
+                    data = _read_sidecar(os.path.join(folder, name[: -len(".diga.json")]))
+                    if data and data.get("recording_id"):
+                        self.keys.add(f"{data.get('recording_id')}|{data.get('program_name') or ''}")
+                    continue
+                if not lower.endswith((".ts", ".mkv", ".mp4")) or name.startswith("."):
+                    continue
+                title, date = _diga_split_stem(os.path.splitext(name)[0])
+                key = _diga_normalize_name(title)
+                if _DIGA_PUA.search(key):
+                    self.patterns.append((re.compile("".join(".?" if _DIGA_PUA.match(ch) else re.escape(ch) for ch in key) + "$"), date))
+                self.names.setdefault(key, set()).add(date)
+
+    @staticmethod
+    def _date_ok(dates, date: str) -> bool:
+        return (not date) or (date in dates) or ("" in dates)
+
+    def contains(self, entry: dict) -> bool:
+        if f"{entry.get('id') or ''}|{entry.get('title') or ''}" in self.keys:
+            return True
+        title = _sanitize_title(entry.get("title", "") or "番組")
+        date = _diga_date_digits(entry.get("date"))
+        key = _diga_normalize_name(title)
+        dates = self.names.get(key)
+        if dates is not None and self._date_ok(dates, date):
+            return True
+        if _DIGA_PUA.search(key):   # 録画の題名の側に外字がある
+            pattern = re.compile("".join(".?" if _DIGA_PUA.match(ch) else re.escape(ch) for ch in key) + "$")
+            for name, ds in self.names.items():
+                if pattern.match(name) and self._date_ok(ds, date):
+                    return True
+        for pattern, d in self.patterns:   # 保存先の名前の側に外字がある
+            if pattern.match(key) and self._date_ok({d}, date):
+                return True
+        return False
+
+
+def _diga_sorted_dirs() -> List[str]:
+    """本体の仕分けフォルダ(本体にその関数があるときだけ。無ければ空)"""
+    try:
+        main = sys.modules.get("__main__")
+        fn = getattr(main, "list_sorted_dirs", None)
+        return list(fn()) if callable(fn) else []
+    except Exception:
+        return []
+
+
 def _diga_scan_saved_rows(dest: str) -> List[dict]:
     """保存先フォルダ (サブフォルダ含む) の .ts を読み取り、一覧用の行を作る。
 
@@ -1353,7 +1484,16 @@ class DigaWindow(tk.Toplevel):
         self.host.save_settings()
 
     def _select_all(self):
-        self.tree.selection_set(self.tree.get_children(""))
+        """全選択。取得済みの録画は飛ばす(取り直したいものは、1件ずつ選ぶ)"""
+        tab = self._active_tab()
+        if tab is None:
+            return
+        rows = self.tree.get_children("")
+        pick = [iid for iid in rows if not self._is_fetched(tab["entries"].get(iid, {}))]
+        self.tree.selection_set(pick)
+        skipped = len(rows) - len(pick)
+        if skipped:
+            self._set_status(f"{len(pick)} 件を選びました(取得済みの {skipped} 件は飛ばしました。取り直すときは1件ずつ選んでください)")
 
     def _deselect_all(self):
         self.tree.selection_remove(self.tree.get_children(""))
@@ -1597,11 +1737,29 @@ class DigaWindow(tk.Toplevel):
 
         threading.Thread(target=worker, daemon=True).start()
 
+    def _fetched_index(self) -> "_DigaFetchedIndex":
+        """取得済みの見分け(保存先が変わったか、取得が終わったら作り直す)"""
+        dest = self.dest_var.get().strip()
+        cache = getattr(self, "_fetched_cache", None)
+        if cache is None or cache[0] != dest:
+            cache = (dest, _DigaFetchedIndex(dest, _diga_sorted_dirs()))
+            self._fetched_cache = cache
+        return cache[1]
+
+    def _is_fetched(self, entry: dict) -> bool:
+        if not entry or entry.get("kind") != "recording":
+            return False
+        try:
+            return self._fetched_index().contains(entry)
+        except Exception:
+            return False
+
     def _render_entries(self, entries: List[dict], tab_key=None):
         tab = self._tab_by_key(tab_key) or self._active_tab()
         if tab is None:
             return
         tree = tab["tree"]
+        tree.tag_configure("fetched", foreground="#8a8a8a")
         for iid in tree.get_children():
             tree.delete(iid)
         tab["entries"] = {}
@@ -1617,6 +1775,8 @@ class DigaWindow(tk.Toplevel):
                     kind_label = f"録画 (変換 {entry['quality']})"
                 else:
                     kind_label = "録画 (変換のみ)"
+                if self._is_fetched(entry):
+                    kind_label = "✓ 取得済み"
                 values = (
                     entry.get("title", ""),
                     kind_label,
@@ -1625,7 +1785,7 @@ class DigaWindow(tk.Toplevel):
                     _diga_format_size(entry.get("size")),
                     "" if entry.get("copies") is None else str(entry.get("copies")),
                 )
-            iid = tree.insert("", tk.END, values=values)
+            iid = tree.insert("", tk.END, values=values, tags=(("fetched",) if self._is_fetched(entry) else ()))
             tab["entries"][iid] = entry
         self._apply_sort(tab)
         if tab is self._active_tab():
@@ -1945,6 +2105,23 @@ class DigaWindow(tk.Toplevel):
         if not recordings:
             messagebox.showinfo("情報", "録画が選ばれていません (タブで選ぶか、保存リストに追加してください)。", parent=self)
             return
+        self._fetched_cache = None   # 最新の保存先の様子で見分ける
+        fetched = [e for e in recordings if self._is_fetched(e)]
+        if fetched:
+            names = "\n".join("・" + (e.get("title") or "") for e in fetched[:8]) + ("\n…" if len(fetched) > 8 else "")
+            answer = messagebox.askyesnocancel(
+                "取得済みの録画が入っています",
+                f"選んだ {len(recordings)} 件のうち {len(fetched)} 件は、取得済みのようです。\n{names}\n\n"
+                "「はい」… 取得済みを飛ばして取得する\n「いいえ」… 取得済みも、もう一度取得する\n「キャンセル」… やめる",
+                parent=self,
+            )
+            if answer is None:
+                return
+            if answer:
+                recordings = [e for e in recordings if e not in fetched]
+                if not recordings:
+                    self._set_status("取得するものはありませんでした(すべて取得済みでした)")
+                    return
         dest = self.dest_var.get().strip()
         if not dest:
             messagebox.showerror("エラー", "保存先を指定してください。", parent=self)
@@ -2046,6 +2223,7 @@ class DigaWindow(tk.Toplevel):
                     },
                 )
                 saved.append(out_path)
+                _diga_ledger_add(entry, out_path)
                 if result.get("fallback"):
                     fallback_count += 1
                 self.queue.put(
@@ -2367,6 +2545,15 @@ class DigaWindow(tk.Toplevel):
                     # 保存リストの片付け: 成功・スキップ分はリストから外し、
                     # 失敗分は次に試せるよう残す
                     self._prune_save_list(saved, skipped)
+                    self._fetched_cache = None   # 取得済みの見分けを作り直し、一覧の印を付け直す
+                    for _tab in self._tabs:
+                        if not _tab.get("is_savelist") and not _tab.get("is_savedlist"):
+                            for _iid, _entry in _tab["entries"].items():
+                                if self._is_fetched(_entry):
+                                    _values = list(_tab["tree"].item(_iid, "values"))
+                                    if len(_values) > 1:
+                                        _values[1] = "✓ 取得済み"
+                                        _tab["tree"].item(_iid, values=_values, tags=("fetched",))
                     if saved and os.path.abspath(self.dest_var.get()) == os.path.abspath(
                         self.app.folder
                     ):
