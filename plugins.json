@@ -87,9 +87,9 @@
     {
       "file": "diga_keyregen_plugin.py",
       "title": "資格情報を再生成",
-      "version": "2026.12.09.1",
-      "sha256": "63ab8a2eb0a050307dc6dde7d84a15aec8026c411838dbd221deab8aa378cea2",
-      "notes": "インストーラー版でも環境を作れるようにしました(使える Python が無いときは uv が用意します)。別に diga_support フォルダが必要です"
+      "version": "2026.12.16.1",
+      "sha256": "7a95204b9bd1525490cb1b59f135ee2f15dde48bf02eec489695957ac1b5c824",
+      "notes": "版番号の行が抜けていたのを足しました(一覧を作り直すため)"
     }
   ]
 }
