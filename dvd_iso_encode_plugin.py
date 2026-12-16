@@ -78,7 +78,7 @@ import threading
 import time
 
 PLUGIN_API_VERSION = 1
-PLUGIN_VERSION = "2026.12.17.1"
+PLUGIN_VERSION = "2026.12.17.2"
 
 MENU_LABEL = "DVD の ISO をエンコードする..."
 LOG_PREFIX = "[DVD] "
@@ -91,7 +91,10 @@ MODE_LABELS = ((MODE_DEINT, "エンコードする(ふつう)"), (MODE_IVTC, "�
                (MODE_COPY, "無変換で mkv に入れる(映像・音声はそのまま。大きいまま)"))
 DEFAULT_QP = 22                      # DVD は絵が小さいので、放送の録画より少し細かめ
 STALL_SECONDS = 180                  # ffmpeg が、この秒数 まったく進まなければ、止まったとみなして打ちきる
-TITLE_MIN_SEC = 5.0                  # これより短いタイトル(ロゴ・注意書きなど)は、一覧に出さない
+TITLE_MIN_SEC = 5.0
+# ffmpeg が、映像のデータの壊れを知らせる文(MPEG-2 の映像を読んでいて、中身がおかしいとき)
+DECODE_DAMAGE = re.compile(r"damaged|invalid mb type|mb incr|slice mismatch|skipped MB in I|end mismatch|"
+                           r"MVs not available|error while decoding|corrupt decoded frame|concealing", re.IGNORECASE)                  # これより短いタイトル(ロゴ・注意書きなど)は、一覧に出さない
 PROBE_MIN, PROBE_MAX = 24 * 1024 * 1024, 600 * 1024 * 1024    # ffmpeg に、最初に調べさせる量(字幕が出てくる所まで)
 LANGUAGES = {"ja": "jpn", "en": "eng", "fr": "fra", "de": "deu", "es": "spa", "it": "ita", "zh": "zho", "ko": "kor",
              "pt": "por", "ru": "rus", "nl": "nld", "sv": "swe", "th": "tha", "ar": "ara"}
@@ -600,9 +603,12 @@ def continuous_time(chunks, info=None):
     「いつから・いつまで」出るかが書いてある。前のかたまりの「いつまで」と、次の「いつから」が離れていたら、
     その差を、以後の映像・音声・字幕の時刻ぜんぶに足す(プレーヤーが、つなぎ目でやっているのと同じこと)。
     映像・音声・字幕に同じだけ足すので、音ずれは起きない。データの中身は、時刻のほかは変えない。
-    info を渡すと、info["joins"] に、つないだ回数を入れる。
+    info を渡すと、info["joins"] に、つないだ回数を、info["holes"] に、読めずに 0 で埋まっている区間の数を、
+    info["lost"] に、その区間のセクタの合計を入れる。区間の数は、時刻のつなぎかたとは別に、続いている所を1つとして数える
+    (区間のあとで時刻が戻っていても、区間がタイトルの終わりまで続いていても、1つ)。
     """
     offset, expected, joins, lost, holes, lost_total = 0, None, 0, 0, 0, 0
+    in_hole = False
     for data in chunks:
         if len(data) % SECTOR:
             yield data                                   # セクタの区切りに合っていない(ふつうは無い)。さわらない
@@ -612,7 +618,11 @@ def continuous_time(chunks, info=None):
             if data[o + 3] != 0xBA or data[o:o + 3] != b"\x00\x00\x01":
                 lost += 1                                # DVD のセクタの形をしていない = 読めずに 0 で埋まった所(傷)
                 lost_total += 1
+                if not in_hole:
+                    holes += 1                           # 新しい区間の始まり(チャンクの切れ目をまたいでも、続きは数えない)
+                    in_hole = True
                 continue
+            in_hole = False
             if data[o + 17] == 0xBB and data[o + 14:o + 17] == b"\x00\x00\x01":
                 # 案内のセクタ: 00 00 01 BB(システムヘッダー)のあとに、00 00 01 BF(案内 PCI)が来る
                 at = o + 20 + (data[o + 18] << 8 | data[o + 19])
@@ -624,9 +634,7 @@ def continuous_time(chunks, info=None):
                         # 読めなかった所をはさんで、そのぶんだけ時刻が先へ進んでいるのは、ほんとうの空き。詰めずに、そのまま残す
                         # (詰めると、映像と音声が、傷のたびにずれていく)。目安は、失ったデータ 1秒 = 60KB 以上、として見る
                         real_gap = lost > 0 and 0 <= ahead <= lost * SECTOR * 90000 // 60000 + 90000
-                        if real_gap:
-                            holes += 1
-                        elif abs(ahead) > 45000:         # 0.5秒より大きく飛んだ(場面のかたまりが変わって、時刻が戻った)
+                        if not real_gap and abs(ahead) > 45000:         # 0.5秒より大きく飛んだ(場面のかたまりが変わって、時刻が戻った)
                             offset = expected - start
                             joins += 1
                     lost = 0
@@ -1170,6 +1178,8 @@ def encode_title(ffmpeg, ffprobe, title, dst, mode, encoder_args, to_aac=False, 
             for raw in proc.stderr:
                 line = raw.decode("utf-8", errors="replace").rstrip()
                 errors.append(line)
+                if DECODE_DAMAGE.search(line):
+                    state["damage"] = state.get("damage", 0) + 1
                 key = re.sub(r"[0-9]+", "#", line)[:60]
                 if line.strip() and state["logged"] < 40 and key != state["last"]:    # 手がかりになるので、出たときにログへ(多すぎない程度に)
                     state["logged"] += 1
@@ -1231,6 +1241,16 @@ def encode_title(ffmpeg, ffprobe, title, dst, mode, encoder_args, to_aac=False, 
             log(f"読めずに 0 で埋まっている所が {state['holes']} か所(あわせて {state['lost'] * SECTOR / 1048576:,.2f} MB)ありました。"
                 + ("壊れたコマ・音は捨てて、絵と音の長さをそろえました" if repair else
                    "そこでは、絵や音が乱れます。編集ソフトや mp4 で困るときは、「傷のあるディスク用」にチェックを入れて、エンコードしなおしてください"))
+            title["damaged"] = True
+        if state.get("damage") and mode != MODE_COPY:
+            # セクタの形はそろっている(0 で埋まってはいない)が、映像の中身が壊れている所。読めたはずの所の乱れや、
+            # 元の記録そのものの乱れ。「読めずに 0 で埋まっている所」とは別に出す
+            if state.get("lost"):
+                log(f"映像のデータが壊れていて、絵が乱れる所がありました(ffmpeg の知らせ {state['damage']:,} 回。"
+                    "0 で埋まっている所の前後で出たものも、ふくみます)")
+            else:
+                log(f"映像のデータが壊れていて、絵が乱れる所がありました(ffmpeg の知らせ {state['damage']:,} 回)。"
+                    "読めずに 0 になった所は無いので、ディスクに記録されている中身そのものの乱れかもしれません")
             title["damaged"] = True
         if state.get("joins"):
             log(f"時刻が途中で 0 に戻る所が {state['joins']} か所あったので、1本につないでから渡しました")

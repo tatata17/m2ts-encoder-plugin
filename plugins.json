@@ -52,9 +52,9 @@
     {
       "file": "dvd_iso_encode_plugin.py",
       "title": "DVD の ISO をエンコードする",
-      "version": "2026.12.17.1",
-      "sha256": "e9cbbe2acac1ea58a11034f440bd2e0d712f343d808e263d88878620561e8e72",
-      "notes": "目次が読めない ISO から、映像の場所を探して取り出せるようにしました"
+      "version": "2026.12.17.2",
+      "sha256": "0291be35790d6515ebdf188d346c7bedffbe5a120f26d91aacc9fe6f97c87d1f",
+      "notes": "読めずに 0 で埋まっている所の数が、0 か所と出ることがあるのを直しました。映像の中身が壊れていて絵が乱れる所も、ログに出すようにしました"
     },
     {
       "file": "disc_rescue_plugin.py",
