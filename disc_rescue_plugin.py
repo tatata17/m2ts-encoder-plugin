@@ -23,6 +23,7 @@ m2ts-encoder のプラグイン: 読みにくいディスクを ISO に救い出
 ファイルの一覧は、ISO9660 という形式の目次から読みます。UDF という形式の目次しか無いディスク(BD や、一部の DVD)では、
 読めた量と読めなかった量だけを出し、どのファイルかは出ません。
 できた ISO は、「DVD の ISO をエンコードする」に、そのまま渡せます(読めなかった所は、絵や音が乱れます)。
+先頭の目次の所が読めなかった ISO も、渡せます(目次が無くても、映像の場所を探して取り出します。2026.12.17.1 から)。
 
 できないこと:
   ・ドライブがディスクを認識しない(エクスプローラーにドライブの中身が出ない・「ディスクを入れてください」と出る)ものは、読めません
@@ -45,7 +46,7 @@ import threading
 import time
 
 PLUGIN_API_VERSION = 1
-PLUGIN_VERSION = "2026.12.05.1"
+PLUGIN_VERSION = "2026.12.17.1"
 
 MENU_LABEL = "読みにくいディスクを ISO に救い出す..."
 LOG_PREFIX = "[ディスク救出] "
@@ -479,6 +480,19 @@ def iso_files(iso_path):
     return sorted(result, key=lambda item: item[1])
 
 
+def has_disc_toc(iso_path):
+    """ISO の先頭に、ディスクの目次(ISO9660 か UDF)の印があるか"""
+    try:
+        with open(iso_path, "rb") as f:
+            f.seek(16 * SECTOR)
+            pvd = f.read(6)
+            f.seek(256 * SECTOR)
+            anchor = f.read(2)
+    except OSError:
+        return False
+    return pvd[1:6] == b"CD001" or anchor == b"\x02\x00"
+
+
 def summary(states, iso_path):
     """結果の文(読めた割合と、読めなかった所が、どのファイルの・どのあたりか)"""
     c = counts(states)
@@ -489,10 +503,18 @@ def summary(states, iso_path):
              f"(あわせて {lost * SECTOR / 1048576:,.2f} MB)"]
     if lost == 0:
         return "\n".join(lines + ["ぜんぶ読めました。"])
+    if c["later"] + c["untried"]:
+        lines.append(f"まだ細かく読みなおしていない所が {(c['later'] + c['untried']) * SECTOR / 1048576:,.1f} MB あります。"
+                     "同じ出力先でもう一度始めると、続きから(そこだけ)読みなおします")
     holes = [(start, count) for start, count, value in runs_of(states) if value != GOOD]
     files = iso_files(iso_path)
     if not files:
         lines.append("どのファイルかは、出せません(ISO9660 の目次が無い = UDF だけのディスクか、目次のある所が読めませんでした)。")
+        if not has_disc_toc(iso_path):
+            lines.append("")
+            lines.append("ディスクの目次(ISO9660 / UDF)が読めていないので、この ISO は、ディスクとしては開けません。")
+            lines.append("DVD の映像なら、「DVD の ISO をエンコードする」に、この ISO をそのまま渡してください。"
+                         "目次が無くても、映像の場所を探して取り出します(残っていれば、タイトルごとの目次も使います)。")
         return "\n".join(lines)
     lines.append("")
     lines.append("読めなかった所があるファイル:")
