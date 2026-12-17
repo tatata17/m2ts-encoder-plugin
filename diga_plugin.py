@@ -28,7 +28,7 @@ from tkinter import filedialog, messagebox, ttk
 from typing import Dict, List, Optional, Tuple
 
 PLUGIN_API_VERSION = 1
-PLUGIN_VERSION = "2026.12.18.4"   # 自動更新の一覧(plugins.json)が見る版。中身を変えたら上げる
+PLUGIN_VERSION = "2026.12.18.5"   # 自動更新の一覧(plugins.json)が見る版。中身を変えたら上げる
 
 NO_PROGRAM_INFO = "(番組情報を取得できませんでした)"
 
@@ -498,6 +498,14 @@ def _detect_ts_layout(fh, size):
     return None
 
 
+_TS_KIND = {0x01: "映像", 0x02: "映像", 0x1B: "映像", 0x24: "映像", 0x03: "音声", 0x04: "音声", 0x0F: "音声", 0x11: "音声"}
+
+
+def _ts_hms(sec):
+    sec = int(sec)
+    return f"{sec // 3600}:{sec % 3600 // 60:02d}:{sec % 60:02d}"
+
+
 def _verify_ts(path, expected_seconds):
     """保存した TS の簡易検証。結果の文章 (リスト) を返す。
 
@@ -506,6 +514,8 @@ def _verify_ts(path, expected_seconds):
     エラー表示 (TEI)、PID ごとの continuity counter の欠落、最初と最後の
     PCR から求めた長さと番組の長さの一致。問題があってもファイルは
     消さず、警告として報告するだけにする。
+    欠落は「どこ(再生位置)」「何(映像・音声・字幕やデータ放送)」も出す。
+    映像・音声以外(データ放送・字幕・番組表など)だけの欠落は再生に響かないので、疑いには数えない。
     """
     from pathlib import Path
 
@@ -514,15 +524,20 @@ def _verify_ts(path, expected_seconds):
     packets = 0
     sync_errors = 0
     tei_errors = 0
-    cc_errors = 0
     last_cc = {}
     first_pcr = None
     last_pcr = None
+    pcr_pid = None
+    pcr_offset = 0          # 33 bit の PCR が一周したときの足し分
+    pmt_pids = set()
+    kinds = {0x00: "番組表など", 0x11: "番組表など", 0x12: "番組表など", 0x14: "番組表など", 0x24: "番組表など"}
+    losses = []             # (再生位置の秒, PID)
     with open(path, "rb") as fh:
         layout = _detect_ts_layout(fh, size)
         if layout is None:
             return ["検証: TS の形式を判定できませんでした（検証をスキップしました）"]
         packet_size, sync_offset = layout
+        ts0 = packet_size - 188   # 192 バイト(TTS)なら先頭4バイトを飛ばす
         fh.seek(sync_offset)
         while True:
             buf = fh.read(packet_size * 8192)
@@ -536,39 +551,72 @@ def _verify_ts(path, expected_seconds):
                     continue
                 packets += 1
                 tei = buf[off + 1] & 0x80
+                pusi = buf[off + 1] & 0x40
                 pid = ((buf[off + 1] & 0x1F) << 8) | buf[off + 2]
                 afc = (buf[off + 3] >> 4) & 0x03
                 cc = buf[off + 3] & 0x0F
                 if tei:
                     tei_errors += 1
-                if pid != 0x1FFF:
-                    if afc in (2, 3) and buf[off + 4] >= 1 and (buf[off + 5] & 0x80):
-                        # discontinuity_indicator がある所は CC が飛んでも正常
-                        last_cc.pop(pid, None)
-                    if afc in (1, 3):
-                        prev = last_cc.get(pid)
-                        if prev is not None and cc != (prev + 1) & 0x0F and cc != prev:
-                            cc_errors += 1
-                        last_cc[pid] = cc
-                    if afc in (2, 3) and buf[off + 4] >= 7 and (buf[off + 5] & 0x10):
-                        base = (
-                            (buf[off + 6] << 25)
-                            | (buf[off + 7] << 17)
-                            | (buf[off + 8] << 9)
-                            | (buf[off + 9] << 1)
-                            | (buf[off + 10] >> 7)
-                        )
-                        if first_pcr is None:
-                            first_pcr = base
-                        last_pcr = base
+                if pid == 0x1FFF:
+                    continue
+                if afc in (2, 3) and buf[off + 4] >= 1 and (buf[off + 5] & 0x80):
+                    # discontinuity_indicator がある所は CC が飛んでも正常
+                    last_cc.pop(pid, None)
+                if afc in (2, 3) and buf[off + 4] >= 7 and (buf[off + 5] & 0x10) and (pcr_pid is None or pid == pcr_pid):
+                    base = (
+                        (buf[off + 6] << 25)
+                        | (buf[off + 7] << 17)
+                        | (buf[off + 8] << 9)
+                        | (buf[off + 9] << 1)
+                        | (buf[off + 10] >> 7)
+                    )
+                    pcr_pid = pid
+                    if last_pcr is not None and base + pcr_offset < last_pcr - (1 << 32):
+                        pcr_offset += 1 << 33
+                    base += pcr_offset
+                    if first_pcr is None:
+                        first_pcr = base
+                    last_pcr = base
+                if afc in (1, 3):
+                    prev = last_cc.get(pid)
+                    if prev is not None and cc != (prev + 1) & 0x0F and cc != prev:
+                        pos = (last_pcr - first_pcr) / 90000.0 if first_pcr is not None else 0.0
+                        losses.append((pos, pid))
+                    last_cc[pid] = cc
+                    # PAT / PMT を読んで、PID が映像か音声か知る(1パケットに収まる表だけ)
+                    if pusi and (pid == 0 or pid in pmt_pids):
+                        p = off + 4 + (1 + buf[off + 4] if afc == 3 else 0)
+                        p += 1 + buf[p] if p < off + 188 else 0
+                        if p + 8 <= off + 188:
+                            sec_len = ((buf[p + 1] & 0x0F) << 8) | buf[p + 2]
+                            end = min(p + 3 + sec_len - 4, off + 188)
+                            if pid == 0 and buf[p] == 0x00:
+                                q = p + 8
+                                while q + 4 <= end:
+                                    if (buf[q] << 8 | buf[q + 1]) != 0:
+                                        pmt = ((buf[q + 2] & 0x1F) << 8) | buf[q + 3]
+                                        pmt_pids.add(pmt)
+                                        kinds.setdefault(pmt, "番組表など")
+                                    q += 4
+                            elif buf[p] == 0x02 and p + 12 <= end:
+                                q = p + 12 + (((buf[p + 10] & 0x0F) << 8) | buf[p + 11])
+                                while q + 5 <= end:
+                                    es_pid = ((buf[q + 1] & 0x1F) << 8) | buf[q + 2]
+                                    kinds[es_pid] = _TS_KIND.get(buf[q], "字幕・データ放送")
+                                    q += 5 + (((buf[q + 3] & 0x0F) << 8) | buf[q + 4])
     lines = []
     problems = []
     if sync_errors:
         problems.append(f"同期バイト異常 {sync_errors} 件")
     if tei_errors:
         problems.append(f"エラーパケット {tei_errors} 件")
-    if cc_errors:
-        problems.append(f"パケット欠落の疑い {cc_errors} 件")
+    if any(v in ("映像", "音声") for v in kinds.values()):
+        av = [(t, pid) for t, pid in losses if kinds.get(pid) in ("映像", "音声")]
+        other = [(t, pid) for t, pid in losses if kinds.get(pid) not in ("映像", "音声")]
+    else:   # 番組の表(PMT)が読めなかったときは、見分けずにすべて疑いとして数える
+        av, other = losses, []
+    if av:
+        problems.append(f"パケット欠落の疑い {len(av)} 件")
     duration = None
     if first_pcr is not None and last_pcr is not None and last_pcr > first_pcr:
         duration = (last_pcr - first_pcr) / 90000.0
@@ -578,14 +626,35 @@ def _verify_ts(path, expected_seconds):
             problems.append(
                 f"長さが合いません (取得 {duration / 60:.0f} 分 / 番組 {expected_seconds / 60:.0f} 分)"
             )
+
+    def where(items):
+        # 1秒以内に続くものは1か所にまとめる。多いときは先頭10か所
+        spots = []
+        for t, pid in sorted(items):
+            kind = kinds.get(pid, "不明")
+            if spots and t - spots[-1][0] <= 1.0:
+                spots[-1][2].add(kind)
+                spots[-1][1] += 1
+            else:
+                spots.append([t, 1, {kind}])
+        text = "、".join(
+            f"{_ts_hms(t)} {'・'.join(sorted(k))}" + (f"×{n}" if n > 1 else "") for t, n, k in spots[:10]
+        )
+        return text + (f" ほか {len(spots) - 10} か所" if len(spots) > 10 else "")
+
+    extra = ""
+    if other:
+        extra = f" (映像・音声以外の欠落 {len(other)} 件: {where(other)} — 再生には響きません)"
     if problems:
-        lines.append("検証: " + "、".join(problems) + " — ファイルは保存してあります")
+        lines.append("検証: " + "、".join(problems) + " — ファイルは保存してあります" + extra)
+        if av:
+            lines.append("検証: 欠落の場所(再生位置): " + where(av))
     elif duration is not None:
         lines.append(
-            f"検証OK: 長さ {int(duration) // 60} 分 {int(duration) % 60} 秒 / 欠落なし ({packets} パケット)"
+            f"検証OK: 長さ {int(duration) // 60} 分 {int(duration) % 60} 秒 / 映像・音声の欠落なし ({packets} パケット)" + extra
         )
     else:
-        lines.append(f"検証: 欠落なし ({packets} パケット)。長さは判定できませんでした")
+        lines.append(f"検証: 欠落なし ({packets} パケット)。長さは判定できませんでした" + extra)
     return lines
 
 
