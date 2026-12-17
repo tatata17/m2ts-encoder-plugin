@@ -28,7 +28,7 @@ from tkinter import filedialog, messagebox, ttk
 from typing import Dict, List, Optional, Tuple
 
 PLUGIN_API_VERSION = 1
-PLUGIN_VERSION = "2026.12.18.6"   # 自動更新の一覧(plugins.json)が見る版。中身を変えたら上げる
+PLUGIN_VERSION = "2026.12.18.7"   # 自動更新の一覧(plugins.json)が見る版。中身を変えたら上げる
 
 NO_PROGRAM_INFO = "(番組情報を取得できませんでした)"
 
@@ -1070,15 +1070,26 @@ def _diga_record_result(entry: dict, out_path: str, state: str, notices: List[st
         out_path if state != "failed" else "", f"{(size or 0) / 1024 ** 3:.2f}" if size else "", entry.get("id") or "",
     ]
     path = _diga_result_csv_path()
-    for target in (path, path[:-4] + "(Excelで開いていて書けなかった分).csv"):
+    spill = path[:-4] + "(Excelで開いていて書けなかった分).csv"
+    for target in (path, spill):
         try:
             new = not os.path.isfile(target)
             with open(target, "a", encoding="utf-8-sig" if new else "utf-8", newline="") as fh:
                 w = _csv.writer(fh)
                 if new:
                     w.writerow(_RESULT_COLUMNS)
+                if target == path and os.path.isfile(spill):
+                    # 前に書けなかった分を、本来の記録へ戻してから足す
+                    try:
+                        with open(spill, "r", encoding="utf-8-sig", newline="") as sf:
+                            left = list(_csv.reader(sf))[1:]
+                        w.writerows(left)
+                        fh.flush()
+                        os.remove(spill)
+                    except OSError:
+                        pass   # そちらが開かれていたら、次の機会に戻す
                 w.writerow(row)
-            return "" if target == path else f"記録ファイルが開かれていたため、{os.path.basename(target)} に書きました"
+            return "" if target == path else f"記録ファイルが開かれていたため、{os.path.basename(target)} に書きました(閉じた後の取得で、元の記録へまとめます)"
         except OSError as e:
             reason = str(e)
     return f"取得の記録を書けませんでした: {reason}"
@@ -2437,7 +2448,7 @@ class DigaWindow(tk.Toplevel):
                     (
                         "file_done",
                         title,
-                        out_path,
+                        final_path,
                         bool(result.get("fallback")),
                         result.get("resource_index"),
                     )
