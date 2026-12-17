@@ -78,7 +78,7 @@ import threading
 import time
 
 PLUGIN_API_VERSION = 1
-PLUGIN_VERSION = "2026.12.17.2"
+PLUGIN_VERSION = "2026.12.17.3"
 
 MENU_LABEL = "DVD の ISO をエンコードする..."
 LOG_PREFIX = "[DVD] "
@@ -137,9 +137,10 @@ def time_text(seconds):
 class IsoSource:
     """ISO ファイル。中の VIDEO_TS のファイルが、ISO の中のどこにあるか(場所と大きさ)を調べておく"""
 
-    def __init__(self, path):
+    def __init__(self, path, should_stop=lambda: False, status=lambda text: None):
         self.path = path
         self.name = os.path.splitext(os.path.basename(path))[0]
+        self._should_stop, self._status = should_stop, status
         self.files = {}                    # "VTS_01_1.VOB" → (ISO の中での位置, 大きさ)
         self.carved = None                 # 目次が無くて、映像の場所を探したとき: その結果
         self.carve_notes = {}              # タイトルセットの番号 → 探した結果(読めていない所の割合など)
@@ -205,7 +206,13 @@ class IsoSource:
         見つけた タイトルセットを、VTS_01_1.VOB… / VTS_01_0.IFO(.BUP)… という名前で、self.files に入れる
         (あとは、目次のある ISO と同じ流れで読める)。
         """
-        found = carve_dvd(f, os.path.getsize(self.path) // SECTOR, load_unread(self.path))
+        total = os.path.getsize(self.path) // SECTOR
+
+        def progress(done):
+            self._status(f"ディスクの目次が無いので、映像の場所を探しています … {done * 100 // max(1, total)}%"
+                         f"({done * SECTOR // 1048576:,} / {total * SECTOR // 1048576:,} MB)")
+
+        found = carve_dvd(f, total, load_unread(self.path), should_stop=self._should_stop, progress=progress)
         self.carved = found
         for n, ts in enumerate(found["sets"], 1):
             self.files[f"VTS_{n:02d}_1.VOB"] = (ts["start"] * SECTOR, (ts["end"] - ts["start"]) * SECTOR)
@@ -302,6 +309,8 @@ class FolderSource:
 # 目次の無い ISO から、映像の場所を探す
 # ----------------------------------------------------------------------
 _CARVE_CHUNK = 8192                   # 1回に読むセクタ数(16MB)
+_VOBU_MAX = 4096                      # ナビ用のパックから、そのかたまりの終わりまでのセクタ数の上限(ほんとうは数百。これより大きいのは壊れ)
+_IFO_MAX = 4096                       # タイトルセットの目次の大きさの上限(セクタ。ほんとうは数十)
 _UNTRIED, _GOOD = 0, 1                # 救出の記録(.rescue.json)の、セクタの状態のうち「まだ」と「読めた」
 
 
@@ -326,6 +335,13 @@ def parse_nav(block):
     ナビ用のパック(約0.5秒ごとにある、映像の道しるべ)なら、(NV_PCK_LBN, VOBU_EA, VOB の番号, 始まりの時刻, 終わりの時刻)。
     NV_PCK_LBN は「このパックが、映像ファイル(VOB)の先頭から何セクタ目か」。違うパックなら None
     """
+    try:
+        return _parse_nav(block)
+    except (IndexError, struct.error):
+        return None                       # 壊れたパック(長さの書いてある所がおかしい、など)。飛ばす
+
+
+def _parse_nav(block):
     if len(block) < SECTOR or block[:4] != b"\x00\x00\x01\xba" or (block[4] >> 6) != 1:
         return None
     p = 14 + (block[13] & 7)
@@ -333,6 +349,8 @@ def parse_nav(block):
         return None
     p += 6 + struct.unpack_from(">H", block, p + 4)[0]
     if block[p:p + 4] != b"\x00\x00\x01\xbf" or block[p + 6] != 0:          # PCI
+        return None
+    if p + 27 > SECTOR:
         return None
     s_ptm, e_ptm = struct.unpack_from(">II", block, p + 7 + 12)
     p += 6 + struct.unpack_from(">H", block, p + 4)[0]
@@ -342,17 +360,26 @@ def parse_nav(block):
     return lbn, ea, struct.unpack_from(">H", block, p + 7 + 24)[0], s_ptm, e_ptm
 
 
-def carve_dvd(f, sectors, unread=None, should_stop=lambda: False):
+def carve_dvd(f, sectors, unread=None, should_stop=lambda: False, progress=lambda done: None):
     """
     ISO をはじめから読んで、映像ファイル(タイトルセットの本編の VOB)の場所を探す。
     ナビ用のパックのセクタ番号から NV_PCK_LBN を引くと、その映像ファイルの始まりが出る。始まりが同じものを1つにまとめる。
     タイトルセットの目次(IFO)と控え(BUP)の断片も拾って、メニューの映像と本編を見分ける。
+    傷のあるディスクが相手なので、壊れたナビ用のパック・目次の断片は、1つずつ飛ばして先へ進む(全体は止めない)。
+    should_stop() が真になったら、DvdError("中止しました")。progress(読んだセクタ数) で、進み具合を知らせる。
     戻り値: {"sets": [{"start", "end", "ifo", "bup", "ifo_sectors", "seconds", "unread"}…], "menus": 数}
     """
     groups, ifos = {}, []
     f.seek(0)
     sector = 0
-    while sector < sectors and not should_stop():
+    shown = 0.0
+    while sector < sectors:
+        if should_stop():
+            raise DvdError("中止しました")
+        now = time.monotonic()
+        if now - shown >= 0.5:
+            shown = now
+            progress(sector)
         data = f.read(_CARVE_CHUNK * SECTOR)
         if not data:
             break
@@ -367,7 +394,10 @@ def carve_dvd(f, sectors, unread=None, should_stop=lambda: False):
                     continue
                 lbn, ea, _vob, s_ptm, e_ptm = nav
                 here = sector + k
-                g = groups.setdefault(here - lbn, {"start": here - lbn, "end": here - lbn, "seconds": 0.0})
+                if lbn > here or ea > _VOBU_MAX:
+                    continue                      # ありえない値(壊れたパック)。飛ばす
+                g = groups.setdefault(here - lbn, {"start": here - lbn, "end": here - lbn, "seconds": 0.0, "navs": 0})
+                g["navs"] += 1
                 g["end"] = max(g["end"], here + ea + 1)
                 if 0 < e_ptm - s_ptm < 90000 * 5:
                     g["seconds"] += (e_ptm - s_ptm) / 90000
@@ -378,6 +408,8 @@ def carve_dvd(f, sectors, unread=None, should_stop=lambda: False):
     for at, block in ifos:
         last_vts, last_ifo = struct.unpack_from(">I", block, 0x0C)[0], struct.unpack_from(">I", block, 0x1C)[0]
         menu, title = struct.unpack_from(">II", block, 0xC0)
+        if not (last_ifo < _IFO_MAX and last_ifo < title <= last_vts and menu <= last_vts and last_vts <= sectors):
+            continue                              # 壊れた目次の断片。使わない
         # IFO はタイトルセットの先頭、控え(BUP)は最後にある。どちらとして数えると、見つけた映像ファイルの始まりに合うかで見分ける
         for origin, kind in ((at, "ifo"), (at - (last_vts - last_ifo), "bup")):
             if title and origin + title in groups:
@@ -394,6 +426,11 @@ def carve_dvd(f, sectors, unread=None, should_stop=lambda: False):
         if start in menus or start < 0:
             continue
         g = groups[start]
+        if g["navs"] < 2 and start not in sets:
+            continue                              # ナビ用のパックが1つだけで、目次も無い: 壊れたパックがたまたま形をなしたもの
+        if start not in sets and any(o is not g and o["navs"] > g["navs"] and o["start"] < g["end"] and g["start"] < o["end"]
+                                     for o in groups.values()):
+            continue                              # もっと大きな映像ファイルと重なる(映像ファイルは重ならない): 壊れたパックの寄せ集め
         ts = sets.get(start, {"start": start})
         ts.setdefault("end", g["end"])
         ts["end"] = min(ts["end"], sectors) if ts["end"] > g["end"] else ts["end"]
@@ -523,12 +560,12 @@ def group_vobs(paths):
     return [sorted(groups[key], key=lambda p: os.path.basename(p).upper()) for key in order]
 
 
-def open_source(path, vobs=None):
+def open_source(path, vobs=None, should_stop=lambda: False, status=lambda text: None):
     if vobs:
         return VobSource(vobs)
     if os.path.isdir(path):
         return FolderSource(path)
-    return VobSource([path]) if path.lower().endswith(".vob") else IsoSource(path)
+    return VobSource([path]) if path.lower().endswith(".vob") else IsoSource(path, should_stop=should_stop, status=status)
 
 
 def read_ranges(parts, ranges, should_stop=lambda: False, chunk=4 * 1024 * 1024):
@@ -758,15 +795,23 @@ def _read_set_titles(source, vts, number):
             title.update({"number": number + len(titles), "vts": vts, "parts": parts, "angles": 1})
             titles.append(title)
         whole = sum(size for _p, _s, size in parts) // SECTOR
-        covered = set()
-        for title in titles:
-            for first, last in title["ranges"]:
-                covered.update(range(first, last + 1))
-        if titles and len(covered) >= whole * 0.9:
+        if titles and covered_sectors((r for t in titles for r in t["ranges"]), whole) >= whole * 0.9:
             return titles
     except (DvdError, struct.error, IndexError):
         pass
     return [_read_whole_set(source, vts, number)]
+
+
+def covered_sectors(ranges, whole):
+    """(最初, 最後) の区間の並びが、0〜whole-1 のうち何セクタを覆うか。重なりは1回だけ数える(区間のまま数えるので、
+    目次の値がおかしくて区間がとても大きくても、メモリは使わない)"""
+    total, reach = 0, 0
+    for first, last in sorted((max(0, a), min(whole - 1, b)) for a, b in ranges):
+        if last < first or last < reach:
+            continue
+        total += last - max(first, reach) + 1
+        reach = last + 1
+    return total
 
 
 def _read_whole_set(source, vts, number):
@@ -1664,7 +1709,8 @@ def _make_window_class(tk, ttk, messagebox, filedialog, simpledialog):
                     break
                 path = self.sources[n]["path"]
                 try:
-                    source = open_source(path, self.sources[n].get("vobs"))
+                    source = open_source(path, self.sources[n].get("vobs"), should_stop=lambda: self._stop,
+                                         status=lambda text: self._queue.put(("status", text)))
                     titles = [t for t in read_titles(source) if t.get("error") or t.get("raw") or t["duration"] >= TITLE_MIN_SEC]
                     good = [t for t in titles if not t.get("error")]
                     for title in good:
@@ -1689,7 +1735,10 @@ def _make_window_class(tk, ttk, messagebox, filedialog, simpledialog):
                     state = f"タイトル {len(good)} 本" if good else "取り出せるタイトルがありません"
                     update = {"name": source.name, "titles": titles, "state": state, "failed": not good}
                 except DvdError as e:
-                    update = {"state": "読めませんでした: " + str(e), "failed": True}
+                    if self._stop:
+                        update = {"state": "中止しました(もう一度選ぶと、読みなおします)", "failed": True}
+                    else:
+                        update = {"state": "読めませんでした: " + str(e), "failed": True}
                 except Exception as e:  # noqa: BLE001
                     update = {"state": f"読めませんでした: {type(e).__name__}: {e}", "failed": True}
                 self.host.log(LOG_PREFIX + f"{path}: {update['state']}")
