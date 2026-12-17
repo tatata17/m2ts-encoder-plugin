@@ -28,7 +28,7 @@ from tkinter import filedialog, messagebox, ttk
 from typing import Dict, List, Optional, Tuple
 
 PLUGIN_API_VERSION = 1
-PLUGIN_VERSION = "2026.12.16.1"   # 自動更新の一覧(plugins.json)が見る版。中身を変えたら上げる
+PLUGIN_VERSION = "2026.12.18.2"   # 自動更新の一覧(plugins.json)が見る版。中身を変えたら上げる
 
 NO_PROGRAM_INFO = "(番組情報を取得できませんでした)"
 
@@ -960,6 +960,61 @@ def _diga_ledger_add(entry: dict, out_path: str) -> None:
         pass
 
 
+# ---------------------------------------------------------------------------
+# 取得の結果の記録 (2026.12.18.2)
+# 1本ごとに、取得が終わった(失敗した)時点で CSV に1行足す。レコーダーから消してよいかの目安も書く。
+# 置き場所は m2ts-encoder のデータフォルダ(保存先には置かない。本体が mkv/mp4 と対の CSV を読むため)
+# ---------------------------------------------------------------------------
+_RESULT_CSV_NAME = "レコーダー取得の記録.csv"
+_RESULT_COLUMNS = ["記録日時", "レコーダーから", "放送日", "番組名", "チャンネル", "長さ", "検証の結果",
+                   "保存先", "サイズ(GB)", "録画ID"]
+
+
+def _diga_result_csv_path() -> str:
+    return os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), _RESULT_CSV_NAME)
+
+
+def _diga_judge(state: str, notices: List[str]) -> str:
+    """レコーダーから消してよいかの目安"""
+    if state == "failed":
+        return "消さない(取得失敗)"
+    if state == "skipped":
+        return "取得済み(今回は取得せず)"
+    text = " ".join(notices or [])
+    if "検証OK" in text:
+        return "消してよい"
+    return "確認してから(再生して確かめる)"
+
+
+def _diga_record_result(entry: dict, out_path: str, state: str, notices: List[str], written=None, message: str = "") -> str:
+    """CSV に1行足す。書けなかったら、その理由を返す(書けたら空文字)"""
+    import csv as _csv
+
+    digits = _diga_date_digits(entry.get("date"))
+    verify = " / ".join(n for n in (notices or []) if n.startswith("検証")) or ("" if state != "ok" else "検証なし")
+    if state == "failed":
+        verify = message
+    size = written if written else (os.path.getsize(out_path) if state == "ok" and os.path.isfile(out_path) else entry.get("size"))
+    row = [
+        time.strftime("%Y-%m-%d %H:%M:%S"), _diga_judge(state, notices), _format_date_digits(digits),
+        entry.get("title") or "", entry.get("channel") or "", entry.get("duration") or "", verify,
+        out_path if state != "failed" else "", f"{(size or 0) / 1024 ** 3:.2f}" if size else "", entry.get("id") or "",
+    ]
+    path = _diga_result_csv_path()
+    for target in (path, path[:-4] + "(Excelで開いていて書けなかった分).csv"):
+        try:
+            new = not os.path.isfile(target)
+            with open(target, "a", encoding="utf-8-sig" if new else "utf-8", newline="") as fh:
+                w = _csv.writer(fh)
+                if new:
+                    w.writerow(_RESULT_COLUMNS)
+                w.writerow(row)
+            return "" if target == path else f"記録ファイルが開かれていたため、{os.path.basename(target)} に書きました"
+        except OSError as e:
+            reason = str(e)
+    return f"取得の記録を書けませんでした: {reason}"
+
+
 class _DigaFetchedIndex:
     """保存先を一度だけ見て、「取得済み」かどうかを答える"""
 
@@ -1240,6 +1295,9 @@ class DigaWindow(tk.Toplevel):
             opt_frame, text="保存リスト (0)", command=self._open_savelist_tab
         )
         self.savelist_button.pack(side=tk.RIGHT, padx=(0, 6))
+        ttk.Button(
+            opt_frame, text="取得の記録", command=self._open_result_csv
+        ).pack(side=tk.RIGHT, padx=(0, 6))
         ttk.Button(
             opt_frame, text="リストに追加", command=self._add_to_save_list
         ).pack(side=tk.RIGHT, padx=(0, 6))
@@ -2185,6 +2243,7 @@ class DigaWindow(tk.Toplevel):
         for entry, out_path in pre_skipped:
             skipped.append(out_path)
             self.queue.put(("file_skipped", entry.get("title", ""), out_path, None))
+            self._note_result(entry, out_path, "skipped", [])
         if pre_skipped:
             self.queue.put(
                 (
@@ -2224,6 +2283,7 @@ class DigaWindow(tk.Toplevel):
                 )
                 saved.append(out_path)
                 _diga_ledger_add(entry, out_path)
+                self._note_result(entry, out_path, "ok", result.get("notices") or [], result.get("written"))
                 if result.get("fallback"):
                     fallback_count += 1
                 self.queue.put(
@@ -2247,6 +2307,8 @@ class DigaWindow(tk.Toplevel):
                         message = "中断しました"
                 problems.append(f"{title}: {message}")
                 self.queue.put(("file_error", title, message))
+                if not self.cancel_requested:
+                    self._note_result(entry, out_path, "failed", [], message=message)
                 if self.cancel_requested:
                     continue
                 kind = _diga_failure_kind(message)
@@ -2325,6 +2387,7 @@ class DigaWindow(tk.Toplevel):
             creationflags=creationflags,
         )
         result: dict = {"ok": False, "message": ""}
+        notices: List[str] = []
         proc = self._proc
         try:
             if proc.stdout is not None:
@@ -2341,6 +2404,7 @@ class DigaWindow(tk.Toplevel):
                             ("progress", data.get("written") or 0, data.get("total"))
                         )
                     elif data.get("type") == "notice":
+                        notices.append(data.get("message", ""))
                         self.queue.put(("notice", data.get("message", "")))
                     elif data.get("type") == "done":
                         result = {
@@ -2357,7 +2421,30 @@ class DigaWindow(tk.Toplevel):
             self._proc = None
         if not result["ok"] and not result["message"]:
             result["message"] = f"ヘルパーが終了しました (code {proc.returncode})"
+        result["notices"] = notices
         return result
+
+    def _note_result(self, entry, out_path, state, notices, written=None, message=""):
+        """取得の結果を記録に1行足す(書けなかったときはログに出す)"""
+        try:
+            problem = _diga_record_result(entry, out_path, state, notices, written, message)
+        except Exception as e:  # noqa: BLE001 - 記録の失敗で取得を止めない
+            problem = f"取得の記録を書けませんでした: {e}"
+        if problem:
+            self.queue.put(("notice", problem))
+
+    def _open_result_csv(self):
+        path = _diga_result_csv_path()
+        if not os.path.isfile(path):
+            messagebox.showinfo("情報", "まだ記録がありません。取得すると、1本ごとに記録されます。", parent=self)
+            return
+        try:
+            if sys.platform == "win32":
+                os.startfile(path)  # type: ignore[attr-defined]
+            else:
+                subprocess.Popen(["xdg-open", path])
+        except Exception as e:
+            messagebox.showerror("エラー", f"開けませんでした: {e}\n{path}", parent=self)
 
     def _cancel_download(self):
         self.cancel_requested = True
@@ -2539,7 +2626,8 @@ class DigaWindow(tk.Toplevel):
                     if problems:
                         summary += f"、問題 {len(problems)} 件"
                     summary += ")"
-                    self._set_status(summary)
+                    summary += "\n\n1本ごとの結果は「取得の記録」で見られます(レコーダーから消してよいかの目安つき)。"
+                    self._set_status(summary.splitlines()[0])
                     for line in problems:
                         self.host.log(f"[レコーダー取得] {line}")
                     # 保存リストの片付け: 成功・スキップ分はリストから外し、
