@@ -28,7 +28,7 @@ from tkinter import filedialog, messagebox, ttk
 from typing import Dict, List, Optional, Tuple
 
 PLUGIN_API_VERSION = 1
-PLUGIN_VERSION = "2026.12.18.5"   # 自動更新の一覧(plugins.json)が見る版。中身を変えたら上げる
+PLUGIN_VERSION = "2026.12.18.6"   # 自動更新の一覧(plugins.json)が見る版。中身を変えたら上げる
 
 NO_PROGRAM_INFO = "(番組情報を取得できませんでした)"
 
@@ -1087,36 +1087,6 @@ def _diga_record_result(entry: dict, out_path: str, state: str, notices: List[st
 _SUSPECT_DIR = "_欠落の可能性あり"   # 保存先の中。欠落の疑いがあった録画をここへ移す
 
 
-def _diga_suspect_load() -> Dict[str, str]:
-    """取得の記録から、録画ごとの最新の目安を集める(取り直して検証OKになれば「消してよい」に変わる)。
-    「レコーダー取得の記録」で始まる CSV をすべて読む(以前のログから作った分も置ける)。
-    キーは「録画ID|題名」と「そろえた題名|日付」の両方。値は「消してよい」か「確認してから…」"""
-    import csv as _csv
-    import glob as _glob
-
-    folder = os.path.dirname(_diga_result_csv_path())
-    rows = []
-    for path in _glob.glob(os.path.join(_glob.escape(folder), _RESULT_CSV_NAME[:-4] + "*.csv")):
-        try:
-            with open(path, "r", encoding="utf-8-sig", newline="") as fh:
-                rows.extend(_csv.DictReader(fh))
-        except (OSError, UnicodeDecodeError, _csv.Error):
-            continue
-    latest: Dict[str, Tuple[str, str]] = {}
-    for row in rows:
-        judge = row.get("レコーダーから") or ""
-        if not (judge.startswith("消してよい") or judge.startswith("確認してから")):
-            continue   # 失敗・飛ばした行では変えない
-        title = row.get("番組名") or ""
-        digits = re.sub(r"\D", "", row.get("放送日") or "")
-        name_key = f"{_diga_normalize_name(_sanitize_title(title or '番組'))}|{digits}"
-        stamp = row.get("記録日時") or ""
-        for key in ([f"id:{row.get('録画ID')}|{title}"] if row.get("録画ID") else []) + [name_key]:
-            if key not in latest or stamp >= latest[key][0]:
-                latest[key] = (stamp, judge)
-    return {k: j for k, (_s, j) in latest.items()}
-
-
 def _diga_move_to_suspect(out_path: str) -> Tuple[str, str]:
     """欠落の疑いがあった録画(と番組情報)を「_欠落の可能性あり」へ移す。(移した先, 失敗の理由)"""
     folder = os.path.join(os.path.dirname(out_path), _SUSPECT_DIR)
@@ -1143,15 +1113,11 @@ class _DigaFetchedIndex:
     """保存先を一度だけ見て、「取得済み」かどうかを答える"""
 
     def __init__(self, dest: str, extra_dirs: Optional[List[str]] = None, plain: bool = False):
-        self.records: Dict[str, str] = {}
         self.suspect_dir: Optional["_DigaFetchedIndex"] = None
-        self.keys = set()
+        self.keys = set()           # 保存先にある番組情報(.diga.json)の録画 ID
+        self.ledger_keys = set()    # このプラグインの取得の記録
         if not plain:
-            try:
-                self.records = _diga_suspect_load()
-            except Exception:
-                self.records = {}
-            self.keys = set(_diga_ledger_load().keys())
+            self.ledger_keys = set(_diga_ledger_load().keys())
             # 「_欠落の可能性あり」フォルダの中身(名前と番組情報だけで見分ける)
             self.suspect_dir = _DigaFetchedIndex(os.path.join(dest, _SUSPECT_DIR), plain=True)
         self.names: Dict[str, set] = {}      # そろえた題名 → 日付の集まり("" は日付不明)
@@ -1178,23 +1144,17 @@ class _DigaFetchedIndex:
 
     def suspect(self, entry: dict) -> bool:
         """取得したが欠落の可能性あり。取り直しの対象。
-        記録の最新が「確認してから」なら疑いあり、「消してよい」なら疑いなし。
-        記録に無ければ、「_欠落の可能性あり」フォルダにあって、保存先には無いものを疑いありとする"""
-        title = entry.get("title") or ""
-        key = _diga_normalize_name(_sanitize_title(title or "番組"))
-        judge = self.records.get(f"id:{entry.get('id') or ''}|{title}") if entry.get("id") else None
-        if judge is None:
-            judge = self.records.get(f"{key}|{_diga_date_digits(entry.get('date'))}")
-        if judge is not None:
-            return judge.startswith("確認してから")
-        return bool(self.suspect_dir and self.suspect_dir.contains(entry) and not self.contains(entry))
+        「_欠落の可能性あり」フォルダにあって、保存先(と仕分けフォルダ)には無いものだけ。
+        確かめて保存先へ手で戻したものや、取り直して保存先にあるものは取得済みとして扱う"""
+        return bool(self.suspect_dir and self.suspect_dir.contains(entry) and not self.contains(entry, use_ledger=False))
 
     @staticmethod
     def _date_ok(dates, date: str) -> bool:
         return (not date) or (date in dates) or ("" in dates)
 
-    def contains(self, entry: dict) -> bool:
-        if f"{entry.get('id') or ''}|{entry.get('title') or ''}" in self.keys:
+    def contains(self, entry: dict, use_ledger: bool = True) -> bool:
+        rid_key = f"{entry.get('id') or ''}|{entry.get('title') or ''}"
+        if rid_key in self.keys or (use_ledger and rid_key in self.ledger_keys):
             return True
         title = _sanitize_title(entry.get("title", "") or "番組")
         date = _diga_date_digits(entry.get("date"))
