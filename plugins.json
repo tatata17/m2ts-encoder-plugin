@@ -59,9 +59,9 @@
     {
       "file": "disc_rescue_plugin.py",
       "title": "読みにくいディスクを ISO に救い出す",
-      "version": "2026.12.17.1",
-      "sha256": "ef5d88226bd0da930f6956fa381450dffdb898a20f6698482f24af7e637d8f4a",
-      "notes": "目次が読めなかったときと、読みなおしていない所が残っているときの案内を足しました"
+      "version": "2026.12.18.1",
+      "sha256": "a53cdd43070c1a5521b8a9867190a925517a4fa0ea34d0cdb8185d6c287e8fd2",
+      "notes": "続きをやるとき、帯の上の、まだ読めていない所をクリックで選んで、そこだけを読めるようにしました"
     },
     {
       "file": "video_repair_plugin.py",
