@@ -28,7 +28,7 @@ from tkinter import filedialog, messagebox, ttk
 from typing import Dict, List, Optional, Tuple
 
 PLUGIN_API_VERSION = 1
-PLUGIN_VERSION = "2026.12.18.2"   # 自動更新の一覧(plugins.json)が見る版。中身を変えたら上げる
+PLUGIN_VERSION = "2026.12.18.4"   # 自動更新の一覧(plugins.json)が見る版。中身を変えたら上げる
 
 NO_PROGRAM_INFO = "(番組情報を取得できませんでした)"
 
@@ -1015,11 +1015,76 @@ def _diga_record_result(entry: dict, out_path: str, state: str, notices: List[st
     return f"取得の記録を書けませんでした: {reason}"
 
 
+_SUSPECT_DIR = "_欠落の可能性あり"   # 保存先の中。欠落の疑いがあった録画をここへ移す
+
+
+def _diga_suspect_load() -> Dict[str, str]:
+    """取得の記録から、録画ごとの最新の目安を集める(取り直して検証OKになれば「消してよい」に変わる)。
+    「レコーダー取得の記録」で始まる CSV をすべて読む(以前のログから作った分も置ける)。
+    キーは「録画ID|題名」と「そろえた題名|日付」の両方。値は「消してよい」か「確認してから…」"""
+    import csv as _csv
+    import glob as _glob
+
+    folder = os.path.dirname(_diga_result_csv_path())
+    rows = []
+    for path in _glob.glob(os.path.join(_glob.escape(folder), _RESULT_CSV_NAME[:-4] + "*.csv")):
+        try:
+            with open(path, "r", encoding="utf-8-sig", newline="") as fh:
+                rows.extend(_csv.DictReader(fh))
+        except (OSError, UnicodeDecodeError, _csv.Error):
+            continue
+    latest: Dict[str, Tuple[str, str]] = {}
+    for row in rows:
+        judge = row.get("レコーダーから") or ""
+        if not (judge.startswith("消してよい") or judge.startswith("確認してから")):
+            continue   # 失敗・飛ばした行では変えない
+        title = row.get("番組名") or ""
+        digits = re.sub(r"\D", "", row.get("放送日") or "")
+        name_key = f"{_diga_normalize_name(_sanitize_title(title or '番組'))}|{digits}"
+        stamp = row.get("記録日時") or ""
+        for key in ([f"id:{row.get('録画ID')}|{title}"] if row.get("録画ID") else []) + [name_key]:
+            if key not in latest or stamp >= latest[key][0]:
+                latest[key] = (stamp, judge)
+    return {k: j for k, (_s, j) in latest.items()}
+
+
+def _diga_move_to_suspect(out_path: str) -> Tuple[str, str]:
+    """欠落の疑いがあった録画(と番組情報)を「_欠落の可能性あり」へ移す。(移した先, 失敗の理由)"""
+    folder = os.path.join(os.path.dirname(out_path), _SUSPECT_DIR)
+    stem, ext = os.path.splitext(os.path.basename(out_path))
+    try:
+        os.makedirs(folder, exist_ok=True)
+        target = os.path.join(folder, stem + ext)
+        n = 2
+        while os.path.exists(target):
+            target = os.path.join(folder, f"{stem}({n}){ext}")
+            n += 1
+        os.replace(out_path, target)
+    except OSError as e:
+        return out_path, str(e)
+    try:
+        if os.path.isfile(_sidecar_path(out_path)):
+            os.replace(_sidecar_path(out_path), _sidecar_path(target))
+    except OSError:
+        pass
+    return target, ""
+
+
 class _DigaFetchedIndex:
     """保存先を一度だけ見て、「取得済み」かどうかを答える"""
 
-    def __init__(self, dest: str, extra_dirs: Optional[List[str]] = None):
-        self.keys = set(_diga_ledger_load().keys())
+    def __init__(self, dest: str, extra_dirs: Optional[List[str]] = None, plain: bool = False):
+        self.records: Dict[str, str] = {}
+        self.suspect_dir: Optional["_DigaFetchedIndex"] = None
+        self.keys = set()
+        if not plain:
+            try:
+                self.records = _diga_suspect_load()
+            except Exception:
+                self.records = {}
+            self.keys = set(_diga_ledger_load().keys())
+            # 「_欠落の可能性あり」フォルダの中身(名前と番組情報だけで見分ける)
+            self.suspect_dir = _DigaFetchedIndex(os.path.join(dest, _SUSPECT_DIR), plain=True)
         self.names: Dict[str, set] = {}      # そろえた題名 → 日付の集まり("" は日付不明)
         self.patterns: List[Tuple["re.Pattern", str]] = []   # 外字を含む名前(どの1文字とも合う)
         for folder in [dest] + list(extra_dirs or []):
@@ -1041,6 +1106,19 @@ class _DigaFetchedIndex:
                 if _DIGA_PUA.search(key):
                     self.patterns.append((re.compile("".join(".?" if _DIGA_PUA.match(ch) else re.escape(ch) for ch in key) + "$"), date))
                 self.names.setdefault(key, set()).add(date)
+
+    def suspect(self, entry: dict) -> bool:
+        """取得したが欠落の可能性あり。取り直しの対象。
+        記録の最新が「確認してから」なら疑いあり、「消してよい」なら疑いなし。
+        記録に無ければ、「_欠落の可能性あり」フォルダにあって、保存先には無いものを疑いありとする"""
+        title = entry.get("title") or ""
+        key = _diga_normalize_name(_sanitize_title(title or "番組"))
+        judge = self.records.get(f"id:{entry.get('id') or ''}|{title}") if entry.get("id") else None
+        if judge is None:
+            judge = self.records.get(f"{key}|{_diga_date_digits(entry.get('date'))}")
+        if judge is not None:
+            return judge.startswith("確認してから")
+        return bool(self.suspect_dir and self.suspect_dir.contains(entry) and not self.contains(entry))
 
     @staticmethod
     def _date_ok(dates, date: str) -> bool:
@@ -1542,7 +1620,7 @@ class DigaWindow(tk.Toplevel):
         self.host.save_settings()
 
     def _select_all(self):
-        """全選択。取得済みの録画は飛ばす(取り直したいものは、1件ずつ選ぶ)"""
+        """全選択。取得済みの録画は飛ばす(欠落の可能性ありは選ぶ。取り直したいものは、1件ずつ選ぶ)"""
         tab = self._active_tab()
         if tab is None:
             return
@@ -1804,13 +1882,32 @@ class DigaWindow(tk.Toplevel):
             self._fetched_cache = cache
         return cache[1]
 
-    def _is_fetched(self, entry: dict) -> bool:
+    def _is_suspect(self, entry: dict) -> bool:
+        """取得したが欠落の可能性あり(取り直す対象)"""
         if not entry or entry.get("kind") != "recording":
             return False
         try:
-            return self._fetched_index().contains(entry)
+            return self._fetched_index().suspect(entry)
         except Exception:
             return False
+
+    def _is_fetched(self, entry: dict) -> bool:
+        """取得済み(欠落の可能性ありのものは含めない)"""
+        if not entry or entry.get("kind") != "recording":
+            return False
+        try:
+            index = self._fetched_index()
+            return index.contains(entry) and not index.suspect(entry)
+        except Exception:
+            return False
+
+    def _fetched_mark(self, entry: dict):
+        """一覧の種類の欄に出す印とタグ(無ければ None)"""
+        if self._is_suspect(entry):
+            return "⚠ 欠落の可能性あり", "suspect"
+        if self._is_fetched(entry):
+            return "✓ 取得済み", "fetched"
+        return None
 
     def _render_entries(self, entries: List[dict], tab_key=None):
         tab = self._tab_by_key(tab_key) or self._active_tab()
@@ -1818,6 +1915,7 @@ class DigaWindow(tk.Toplevel):
             return
         tree = tab["tree"]
         tree.tag_configure("fetched", foreground="#8a8a8a")
+        tree.tag_configure("suspect", foreground="#c05a00")
         for iid in tree.get_children():
             tree.delete(iid)
         tab["entries"] = {}
@@ -1833,8 +1931,9 @@ class DigaWindow(tk.Toplevel):
                     kind_label = f"録画 (変換 {entry['quality']})"
                 else:
                     kind_label = "録画 (変換のみ)"
-                if self._is_fetched(entry):
-                    kind_label = "✓ 取得済み"
+                mark = self._fetched_mark(entry)
+                if mark:
+                    kind_label = mark[0]
                 values = (
                     entry.get("title", ""),
                     kind_label,
@@ -1843,7 +1942,8 @@ class DigaWindow(tk.Toplevel):
                     _diga_format_size(entry.get("size")),
                     "" if entry.get("copies") is None else str(entry.get("copies")),
                 )
-            iid = tree.insert("", tk.END, values=values, tags=(("fetched",) if self._is_fetched(entry) else ()))
+            mark = self._fetched_mark(entry) if entry.get("kind") != "container" else None
+            iid = tree.insert("", tk.END, values=values, tags=((mark[1],) if mark else ()))
             tab["entries"][iid] = entry
         self._apply_sort(tab)
         if tab is self._active_tab():
@@ -2071,7 +2171,7 @@ class DigaWindow(tk.Toplevel):
         """取得が終わった分 (成功・スキップ) を保存リストから外す。"""
         if not self._batch_path_ids:
             return
-        done_paths = set(saved) | set(skipped)
+        done_paths = (set(saved) | set(skipped)) - set(getattr(self, "_batch_suspect_paths", ()))
         done_ids = {
             pid for p, pid in self._batch_path_ids.items() if p in done_paths and pid
         }
@@ -2197,10 +2297,17 @@ class DigaWindow(tk.Toplevel):
             if digits:
                 stem = f"{stem},{digits}"
             out_path = os.path.join(dest, stem + ".ts")
+            if self._is_suspect(entry) and os.path.exists(out_path):
+                # 欠落の可能性ありの取り直し。前のファイルは残し、「(2)」などを付けた名前で保存する
+                n = 2
+                while os.path.exists(os.path.join(dest, f"{stem}({n}).ts")):
+                    n += 1
+                out_path = os.path.join(dest, f"{stem}({n}).ts")
             tasks.append((entry, out_path))
 
         # 完了後に保存リストから片付けるため、保存先と録画 ID の対応を覚える
         self._batch_path_ids = {out_path: entry.get("id") for entry, out_path in tasks}
+        self._batch_suspect_paths = set()   # 欠落の疑いで移したもの(保存リストから外さない)
         list_ids = {e.get("id") for e in self._save_list}
         list_count = sum(1 for e in recordings if e.get("id") in list_ids)
         if list_count:
@@ -2282,8 +2389,19 @@ class DigaWindow(tk.Toplevel):
                     },
                 )
                 saved.append(out_path)
-                _diga_ledger_add(entry, out_path)
-                self._note_result(entry, out_path, "ok", result.get("notices") or [], result.get("written"))
+                notices = result.get("notices") or []
+                final_path = out_path
+                if _diga_judge("ok", notices).startswith("確認してから"):
+                    # 欠落の疑い: 「_欠落の可能性あり」へ移し、取得済みにはしない(保存リストにも残す)
+                    self.__dict__.setdefault("_batch_suspect_paths", set()).add(out_path)
+                    final_path, move_error = _diga_move_to_suspect(out_path)
+                    if move_error:
+                        self.queue.put(("notice", f"「{_SUSPECT_DIR}」へ移せませんでした({move_error}): {out_path}"))
+                    else:
+                        self.queue.put(("notice", f"欠落の可能性があるため「{_SUSPECT_DIR}」へ移しました。一覧から取り直せます: {os.path.basename(final_path)}"))
+                else:
+                    _diga_ledger_add(entry, out_path)
+                self._note_result(entry, final_path, "ok", notices, result.get("written"))
                 if result.get("fallback"):
                     fallback_count += 1
                 self.queue.put(
@@ -2637,11 +2755,12 @@ class DigaWindow(tk.Toplevel):
                     for _tab in self._tabs:
                         if not _tab.get("is_savelist") and not _tab.get("is_savedlist"):
                             for _iid, _entry in _tab["entries"].items():
-                                if self._is_fetched(_entry):
+                                _mark = self._fetched_mark(_entry)
+                                if _mark:
                                     _values = list(_tab["tree"].item(_iid, "values"))
                                     if len(_values) > 1:
-                                        _values[1] = "✓ 取得済み"
-                                        _tab["tree"].item(_iid, values=_values, tags=("fetched",))
+                                        _values[1] = _mark[0]
+                                        _tab["tree"].item(_iid, values=_values, tags=(_mark[1],))
                     if saved and os.path.abspath(self.dest_var.get()) == os.path.abspath(
                         self.app.folder
                     ):
