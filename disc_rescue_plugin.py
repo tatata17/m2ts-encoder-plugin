@@ -51,7 +51,7 @@ import threading
 import time
 
 PLUGIN_API_VERSION = 1
-PLUGIN_VERSION = "2026.12.18.1"
+PLUGIN_VERSION = "2026.12.18.2"
 
 MENU_LABEL = "読みにくいディスクを ISO に救い出す..."
 LOG_PREFIX = "[ディスク救出] "
@@ -637,6 +637,7 @@ def _make_window_class(tk, ttk, messagebox, filedialog):
             self._states = None                    # 前の続きの記録(区分を選ぶため)。無ければ None
             self._regions = []                     # まだ読めていない区分
             self._picked = []                      # 選んだ区分の範囲 [(始まり, 終わり)…]
+            self._pick_iso = ""                    # その選択が、どの ISO のものか(ISO が変わったら、選択を外す)
             self._hover = None                     # カーソルの下の区分(番号)
 
             ttk.Label(self, padding=(10, 10, 10, 4), wraplength=WRAP, justify="left", text=INTRO).pack(fill=tk.X)
@@ -749,12 +750,17 @@ def _make_window_class(tk, ttk, messagebox, filedialog):
             if states is None:
                 iso = self._iso_for_drive()
                 states = load_map(iso + ".rescue.json", None) if iso and os.path.exists(iso) else None
+                if os.path.normcase(iso) != os.path.normcase(self._pick_iso):
+                    # ドライブ・出力先(= 対象の ISO)が変わった: 選択は、前の ISO のものなので、すべて外す
+                    self._pick_iso = iso
+                    self._picked = []
             old = self._picked
             self._states = states
             self._regions = regions_of(states) if states is not None else []
-            # 前に選んでいた所と重なる区分は、選んだままにする(読み終わって、区分の形が変わっても)
+            # 同じ ISO のまま、区分の形が変わったとき(読み終わったあと、など): 前に選んだ範囲に、まるごと入っている区分だけを、
+            # 選んだままにする。重なるだけの区分は選ばない(選んでいない所まで、選択が広がらないように)
             self._picked = [(r["start"], r["end"]) for r in self._regions
-                            if any(r["start"] < b and a < r["end"] for a, b in old)]
+                            if any(a <= r["start"] and r["end"] <= b for a, b in old)]
             self._hover = None
             if states is not None:
                 self._strip = None
