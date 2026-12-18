@@ -28,7 +28,7 @@ from tkinter import filedialog, messagebox, ttk
 from typing import Dict, List, Optional, Tuple
 
 PLUGIN_API_VERSION = 1
-PLUGIN_VERSION = "2026.12.18.7"   # 自動更新の一覧(plugins.json)が見る版。中身を変えたら上げる
+PLUGIN_VERSION = "2026.12.18.8"   # 自動更新の一覧(plugins.json)が見る版。中身を変えたら上げる
 
 NO_PROGRAM_INFO = "(番組情報を取得できませんでした)"
 
@@ -498,7 +498,9 @@ def _detect_ts_layout(fh, size):
     return None
 
 
-_TS_KIND = {0x01: "映像", 0x02: "映像", 0x1B: "映像", 0x24: "映像", 0x03: "音声", 0x04: "音声", 0x0F: "音声", 0x11: "音声"}
+_TS_KIND = {0x01: "映像", 0x02: "映像", 0x1B: "映像", 0x24: "映像", 0x03: "音声", 0x04: "音声", 0x0F: "音声", 0x11: "音声",
+            0x06: "字幕・データ放送", 0x0D: "字幕・データ放送"}   # ここに無い種類は「不明」(欠落は疑いに数える)
+_TS_SAFE = ("字幕・データ放送", "番組表など")   # 欠落しても再生に響かないと確かめられた種類
 
 
 def _ts_hms(sec):
@@ -515,7 +517,8 @@ def _verify_ts(path, expected_seconds):
     PCR から求めた長さと番組の長さの一致。問題があってもファイルは
     消さず、警告として報告するだけにする。
     欠落は「どこ(再生位置)」「何(映像・音声・字幕やデータ放送)」も出す。
-    映像・音声以外(データ放送・字幕・番組表など)だけの欠落は再生に響かないので、疑いには数えない。
+    字幕・データ放送・番組表などと確かめられた PID だけの欠落は再生に響かないので、疑いには数えない。
+    種類が分からない PID の欠落は、映像・音声でないと言い切れないので疑いに数える(消してよい側に倒さない)。
     """
     from pathlib import Path
 
@@ -602,7 +605,8 @@ def _verify_ts(path, expected_seconds):
                                 q = p + 12 + (((buf[p + 10] & 0x0F) << 8) | buf[p + 11])
                                 while q + 5 <= end:
                                     es_pid = ((buf[q + 1] & 0x1F) << 8) | buf[q + 2]
-                                    kinds[es_pid] = _TS_KIND.get(buf[q], "字幕・データ放送")
+                                    if kinds.get(es_pid) not in ("映像", "音声"):   # 一度でも映像・音声だった PID はそのまま
+                                        kinds[es_pid] = _TS_KIND.get(buf[q], "不明")
                                     q += 5 + (((buf[q + 3] & 0x0F) << 8) | buf[q + 4])
     lines = []
     problems = []
@@ -611,8 +615,9 @@ def _verify_ts(path, expected_seconds):
     if tei_errors:
         problems.append(f"エラーパケット {tei_errors} 件")
     if any(v in ("映像", "音声") for v in kinds.values()):
-        av = [(t, pid) for t, pid in losses if kinds.get(pid) in ("映像", "音声")]
-        other = [(t, pid) for t, pid in losses if kinds.get(pid) not in ("映像", "音声")]
+        # 映像・音声でないと確かめられたものだけを外す。種類が分からない PID(表に無い・表を読み切れなかった)は疑いに数える
+        other = [(t, pid) for t, pid in losses if kinds.get(pid) in _TS_SAFE]
+        av = [(t, pid) for t, pid in losses if kinds.get(pid) not in _TS_SAFE]
     else:   # 番組の表(PMT)が読めなかったときは、見分けずにすべて疑いとして数える
         av, other = losses, []
     if av:
@@ -1074,22 +1079,37 @@ def _diga_record_result(entry: dict, out_path: str, state: str, notices: List[st
     for target in (path, spill):
         try:
             new = not os.path.isfile(target)
+            left, note = [], ""
+            if target == path and os.path.isfile(spill):
+                # 前に書けなかった分を、本来の記録へ戻す。すでに入っている行は足さない
+                # (前回まとめた後に別ファイルを消せなかったとき、二重にしないため)
+                try:
+                    with open(spill, "r", encoding="utf-8-sig", newline="") as sf:
+                        left = list(_csv.reader(sf))[1:]
+                    if left and not new:
+                        with open(path, "r", encoding="utf-8-sig", newline="") as mf:
+                            have = {tuple(r) for r in _csv.reader(mf)}
+                        left = [r for r in left if tuple(r) not in have]
+                except (OSError, UnicodeDecodeError, _csv.Error):
+                    left = []   # 読めなければ、次の機会に戻す
+                    spill_read = False
+                else:
+                    spill_read = True
             with open(target, "a", encoding="utf-8-sig" if new else "utf-8", newline="") as fh:
                 w = _csv.writer(fh)
                 if new:
                     w.writerow(_RESULT_COLUMNS)
-                if target == path and os.path.isfile(spill):
-                    # 前に書けなかった分を、本来の記録へ戻してから足す
-                    try:
-                        with open(spill, "r", encoding="utf-8-sig", newline="") as sf:
-                            left = list(_csv.reader(sf))[1:]
-                        w.writerows(left)
-                        fh.flush()
-                        os.remove(spill)
-                    except OSError:
-                        pass   # そちらが開かれていたら、次の機会に戻す
+                w.writerows(left)
                 w.writerow(row)
-            return "" if target == path else f"記録ファイルが開かれていたため、{os.path.basename(target)} に書きました(閉じた後の取得で、元の記録へまとめます)"
+            if target == path and os.path.isfile(spill) and spill_read:
+                try:
+                    os.remove(spill)
+                except OSError as e:
+                    note = (f"{os.path.basename(spill)} の中身は元の記録へまとめましたが、このファイルを消せませんでした({e})。"
+                            "開いていたら閉じてください(同じ行を二重には入れません)")
+            if target == path:
+                return note
+            return f"記録ファイルが開かれていたため、{os.path.basename(target)} に書きました(閉じた後の取得で、元の記録へまとめます)"
         except OSError as e:
             reason = str(e)
     return f"取得の記録を書けませんでした: {reason}"
