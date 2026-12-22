@@ -65,7 +65,7 @@ import zipfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 PLUGIN_API_VERSION = 1
-PLUGIN_VERSION = "2026.12.22.1"
+PLUGIN_VERSION = "2026.12.22.2"
 
 MENU_LABEL = "スマホから操作する..."
 LOG_PREFIX = "[スマホから操作] "
@@ -666,6 +666,7 @@ class Bridge:
             "stopping": bool(getattr(app, "encoding_running", False) and getattr(app, "stop_requested", False)),
             "status": status_text, "presets": self.presets(), "rows": rows, "log_seq": self.log_seq,
             "result": self.last_result, "can_delete": self.delete_allowed(),
+            "delete_to_bin": self.to_bin(),          # スマホの確認の画面に、ごみ箱へ入るかを出すため
         }
 
     # ---- 変える
@@ -1142,7 +1143,11 @@ class RokugaError(Exception):
 
 
 def check_rokuga_digest(data, digest):
-    """取ってきた zip が、公開ページ(GitHub)に記録された SHA-256 と同じかを確かめる。ちがう・記録が無いときは RokugaError"""
+    """取ってきた zip が、公開ページ(GitHub)に記録された SHA-256 と同じかを確かめる。ちがう・記録が無いときは RokugaError。
+
+    確かめられるのは、途中でこわれた・別のファイルが届いた、だけ。記録も、ダウンロードの場所と同じ所(GitHub の API)から受けとるので、
+    公開ページそのものが書きかえられたときは、見つけられない(作った人の署名を確かめるものではない)。
+    """
     match = re.fullmatch(r"sha256:([0-9a-f]{64})", str(digest or "").strip().lower())
     if not match:
         raise RokugaError("録画便の公開ページに、確かめるための記録(SHA-256)が無いので、入れるのをやめました")

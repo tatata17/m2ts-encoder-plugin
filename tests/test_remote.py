@@ -27,9 +27,11 @@ class RemoteDelete(FolderCase):
         self.module = types.SimpleNamespace(delete_file=mock.MagicMock())
         self.settings = {self.r.SETTINGS_PREFIX + "allow_delete": "1"}
 
+    def bridge(self):
+        return self.r.Bridge(types.SimpleNamespace(app=self.app, settings=self.settings, log=lambda text: None), self.module)
+
     def delete(self):
-        host = types.SimpleNamespace(app=self.app, settings=self.settings, log=lambda text: None)
-        bridge = self.r.Bridge(host, self.module)
+        bridge = self.bridge()
         with mock.patch.object(bridge, "_busy_check"):
             return bridge.delete(["1"])
 
@@ -79,6 +81,15 @@ class RemoteDelete(FolderCase):
         self.module.delete_file.side_effect = OSError("ごみ箱に入りません")
         self.assertEqual(self.delete()["error_count"], 1)
         self.assert_kept()
+
+    def test_phone_is_told_where_files_go(self):
+        """スマホの確認の画面に出せるように、ごみ箱へ入るかを知らせる"""
+        for to_bin in (True, False):
+            with self.subTest(to_bin=to_bin):
+                self.app.delete_to_bin = lambda value=to_bin: value
+                bridge = self.bridge()
+                with mock.patch.object(bridge, "_ordered", return_value=[]), mock.patch.object(bridge, "presets", return_value=[]):
+                    self.assertIs(bridge.state()["delete_to_bin"], to_bin)
 
     def test_older_app(self):
         """ごみ箱の設定が無い、前の版の本体でも動く"""
