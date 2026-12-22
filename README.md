@@ -10,7 +10,7 @@
 
 更新するときは、同じ名前のファイルを新しいものに置きかえて、起動しなおします。
 本体(2026.11.30.4 から)の「ツール」→「プラグインを更新...」を使うと、新しい版をまとめて入れられます
-(対象は、下の表のうち `plex_format_plugin.py` / `mono_bilingual_fix_plugin.py` / `comb_fix.py` / `audio_balance_fix_plugin.py` / `interleave_fix_plugin.py` / `ts_drop_check_plugin.py` / `cm_collector_plugin.py` / `dvd_iso_encode_plugin.py` / `disc_rescue_plugin.py` / `video_repair_plugin.py` / `remote_control_plugin.py` の11本です)。
+(対象は、下の表のうち `plex_format_plugin.py` / `mono_bilingual_fix_plugin.py` / `comb_fix.py` / `audio_balance_fix_plugin.py` / `interleave_fix_plugin.py` / `ts_drop_check_plugin.py` / `cm_collector_plugin.py` / `dvd_iso_encode_plugin.py` / `disc_rescue_plugin.py` / `video_repair_plugin.py` / `remote_control_plugin.py` / `diga_plugin.py` / `diga_keyregen_plugin.py` の13本です)。
 プラグインのしくみは、[プラグインの説明](https://tatata17.github.io/m2ts-encoder/plugins.html)を見てください。
 
 ## プラグインの一覧

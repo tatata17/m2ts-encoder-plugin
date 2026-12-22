@@ -37,7 +37,7 @@ import sys
 import threading
 
 PLUGIN_API_VERSION = 1
-PLUGIN_VERSION = "2026.12.04.1"
+PLUGIN_VERSION = "2026.12.22.1"
 
 MENU_LABEL = "壊れた動画を直す..."
 LOG_PREFIX = "[動画を直す] "
@@ -210,6 +210,16 @@ def build_command(ffmpeg, src, dst, info, mode, container, encoder_args):
     return cmd, notes
 
 
+def check_free_space(path, need):
+    """path のあるドライブに、need バイトの空きがあるか。足りなければ RepairError(空きを調べられないときは、そのまま進む)"""
+    try:
+        free = shutil.disk_usage(os.path.dirname(path) or ".").free
+    except OSError:
+        return
+    if free < need:
+        raise RepairError(f"空き容量が足りません(必要 約{need // (1024 * 1024)} MB / 空き {free // (1024 * 1024)} MB)")
+
+
 def repair(ffmpeg, ffprobe, src, mode, container, encoder_args, progress=lambda f: None, log=lambda s: None,
            should_stop=lambda: False, on_process=lambda p: None):
     """
@@ -220,6 +230,9 @@ def repair(ffmpeg, ffprobe, src, mode, container, encoder_args, progress=lambda 
     if not info["video"] and not info["audio"]:
         raise RepairError("映像も音声も見つかりませんでした")
     final = os.path.splitext(src)[0] + OUTPUT_MARK + "." + container
+    # 「入れなおすだけ」は元と同じくらい要る。エンコードしなおすときの大きさは映像しだいなので、半分を目安にする
+    size = os.path.getsize(src)
+    check_free_space(src, (size if mode == MODE_REMUX else size // 2) + 64 * 1024 * 1024)
     tmp = final + ".part"
     cmd, notes = build_command(ffmpeg, src, tmp, info, mode, container, encoder_args)
     errors = []

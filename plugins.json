@@ -17,23 +17,23 @@
     {
       "file": "comb_fix.py",
       "title": "縞(コーミング)を直す",
-      "version": "2026.12.02.1",
-      "sha256": "9f93d721d156f040d70b3a5ddfd847b0032921aee314cadad48e2d1569c03ac8",
-      "notes": "一覧で、Shift+↑↓ で範囲を選べるようにしました(Ctrl+A で全部)"
+      "version": "2026.12.22.1",
+      "sha256": "9b44b231f27041efe1e20c130cd5796bcef540a1e4d3693b241e1ce3c8ecd613",
+      "notes": "始める前に、ドライブの空き容量を確かめるようにしました"
     },
     {
       "file": "audio_balance_fix_plugin.py",
       "title": "左右の音量差を直す",
-      "version": "2026.12.05.2",
-      "sha256": "e026b0ae056788d93f8e6bbad05cfefc1dd77213c947473d915bfc6d98c1e3bd",
-      "notes": "大きいほうの音だけの、モノラルの音声も足せるようにしました(チェックを入れると、2本目に入ります。1本目は、今までどおり、左右をそろえたステレオです)"
+      "version": "2026.12.22.1",
+      "sha256": "bde38f7f572bafd07cba84cb8fe9eefe7d5e3e7e1a9bca9202be6e0b2275557b",
+      "notes": "始める前に、ドライブの空き容量を確かめるようにしました"
     },
     {
       "file": "interleave_fix_plugin.py",
       "title": "音声の並びを直す",
-      "version": "2026.12.02.2",
-      "sha256": "9cc3505036d63845e374965aca38f2abf0ca81316d61b94cab41171ea349b55c",
-      "notes": "一覧で、Shift+↑↓ で範囲を選べるようにしました(Ctrl+A で全部)"
+      "version": "2026.12.22.1",
+      "sha256": "294325eabc8a7b3625ab3493587b1e1e26bd86e296ccb334dc87e871db22e696",
+      "notes": "始める前に、ドライブの空き容量を確かめるようにしました"
     },
     {
       "file": "ts_drop_check_plugin.py",
@@ -66,16 +66,16 @@
     {
       "file": "video_repair_plugin.py",
       "title": "壊れた動画を直す",
-      "version": "2026.12.04.1",
-      "sha256": "4c24791ecadad1aaed253cd4265eb9a67a8a509cd428d068420deebc7c97ec85",
-      "notes": "新しいプラグイン: 編集ソフトで開けない・mp4 にできない動画を、ふつうに扱えるファイルに作りなおします"
+      "version": "2026.12.22.1",
+      "sha256": "02bba9a9bfa1df41136a877f71f7068bfbca2c16dd6071e5840139906487bba6",
+      "notes": "始める前に、ドライブの空き容量を確かめるようにしました"
     },
     {
       "file": "remote_control_plugin.py",
       "title": "スマホから操作する",
-      "version": "2026.12.12.1",
-      "sha256": "c6ccc916156116f4dca1a2bf12a55d628d75492607d546747689b1e3a513c7ce",
-      "notes": "録画便 0.6.9 から同梱される pydtcpip も、いっしょに取ってくるようにしました"
+      "version": "2026.12.22.1",
+      "sha256": "ace756f4c49dac5511148d92a30c4d7434d4c3f33d00fa719db6ceb101fc9239",
+      "notes": "本体の「録画の削除は、ごみ箱へ入れる」の設定に、スマホからの削除も合わせるようにしました。録画便を取ってくるとき、SHA-256 を確かめるようにしました"
     },
     {
       "file": "diga_plugin.py",

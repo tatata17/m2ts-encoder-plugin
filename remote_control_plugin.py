@@ -41,6 +41,7 @@ find_rplsinfo(スキャンの前に、rplsinfo があるか確かめる)、app._
         「ツール」→「プラグイン」→「スマホから操作する...」を開いて、「スマホからの操作を受ける」にチェックを入れます。
 """
 import collections
+import hashlib
 import hmac
 import importlib.machinery
 import importlib.util
@@ -49,6 +50,7 @@ import ipaddress
 import json
 import os
 import queue
+import re
 import secrets
 import shutil
 import socket
@@ -63,7 +65,7 @@ import zipfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 PLUGIN_API_VERSION = 1
-PLUGIN_VERSION = "2026.12.12.1"
+PLUGIN_VERSION = "2026.12.22.1"
 
 MENU_LABEL = "スマホから操作する..."
 LOG_PREFIX = "[スマホから操作] "
@@ -459,7 +461,7 @@ def summarize_rows(rows):
     failed_names = []
     for row in rows:
         label, status = str(row.get("diag_label", "-")), str(row.get("status", ""))
-        if label == "失敗" or status in ("失敗", "エラー", "退避失敗"):
+        if label == "失敗" or status in ("失敗", "エラー", "退避失敗", "空き容量不足"):
             failed += 1
             failed_names.append(str(row.get("program_name") or os.path.basename(str(row.get("path", "")))))
         elif label == "-":
@@ -716,6 +718,11 @@ class Bridge:
     def delete_allowed(self):
         return str(self.host.settings.get(SETTINGS_PREFIX + "allow_delete", "0")) == "1"
 
+    def to_bin(self):
+        """本体の「録画の削除は、ごみ箱へ入れる」が ON か(この設定の無い、前の版の本体では、いつも False)"""
+        ask = getattr(self.app, "delete_to_bin", None)
+        return bool(callable(ask) and callable(getattr(self.app_module, "delete_file", None)) and ask())
+
     def _deletable(self, data):
         """本体の「変換済みm2tsを削除」と同じ条件: 変換済みで、録画そのもののファイルで、ノイズ検査の途中でない"""
         if not data.get("converted") or data.get("noise_state") in ("pending", "interrupted"):
@@ -738,6 +745,7 @@ class Bridge:
         exists_now = getattr(app, "_converted_file_exists_now", None)
         if not callable(exists_now) or not callable(getattr(app, "_is_recording_row", None)):
             raise ApiError("PC の m2ts-encoder が古いので、削除できません。PC のアプリを新しい版にしてください", 501)
+        to_bin = self.to_bin()
         deleted, skipped, errors = [], [], []
         for iid in self._known(ids):
             data = app.row_data[iid]
@@ -757,12 +765,15 @@ class Bridge:
                 skipped.append({"file": name, "reason": "変換後のファイル(mkv/mp4)が見つかりません"})
                 continue
             try:
-                os.remove(path)
+                if to_bin:
+                    self.app_module.delete_file(path, True, interactive=False)     # 入らないものは、消さずに OSError になる
+                else:
+                    os.remove(path)
             except OSError as error:
                 errors.append({"file": name, "reason": str(error)})
                 continue
             deleted.append(name)
-            self.host.log(f"{LOG_PREFIX}スマホから、変換済みの元ファイルを削除しました: {path}")
+            self.host.log(f"{LOG_PREFIX}スマホから、変換済みの元ファイルを{'ごみ箱へ入れました' if to_bin else '削除しました'}: {path}")
             try:
                 app.tree.delete(iid)
             except Exception:  # noqa: BLE001
@@ -1130,6 +1141,15 @@ class RokugaError(Exception):
     """録画便の PC 側ソフトを、入れられなかった・読みこめなかった理由"""
 
 
+def check_rokuga_digest(data, digest):
+    """取ってきた zip が、公開ページ(GitHub)に記録された SHA-256 と同じかを確かめる。ちがう・記録が無いときは RokugaError"""
+    match = re.fullmatch(r"sha256:([0-9a-f]{64})", str(digest or "").strip().lower())
+    if not match:
+        raise RokugaError("録画便の公開ページに、確かめるための記録(SHA-256)が無いので、入れるのをやめました")
+    if hashlib.sha256(data).hexdigest() != match.group(1):
+        raise RokugaError("取ってきたファイルが、公開ページの記録(SHA-256)と一致しません。少し待ってから、もう一度ためしてください")
+
+
 def rokuga_download(folder, fetch=None):
     """
     録画便の公開ページから PC 側のソフトを取ってきて、folder に置く。戻り値は、公開ページの版の名前(例: "v0.6.5")。
@@ -1151,11 +1171,14 @@ def rokuga_download(folder, fetch=None):
         raise
     except Exception as e:  # noqa: BLE001
         raise RokugaError(f"録画便の公開ページを見られませんでした({type(e).__name__})。インターネットにつながっているか、確かめてください") from None
-    url = next((str(a.get("browser_download_url") or "") for a in release.get("assets") or [] if a.get("name") == ROKUGA_ASSET), "")
+    asset = next((a for a in release.get("assets") or [] if a.get("name") == ROKUGA_ASSET), {})
+    url = str(asset.get("browser_download_url") or "")
     if not url:
         raise RokugaError("録画便の公開ページに、PC 用のファイルが見つかりませんでした")
     try:
-        archive = zipfile.ZipFile(io.BytesIO(fetch(url, ROKUGA_MAX_BYTES, "application/octet-stream")))
+        data = fetch(url, ROKUGA_MAX_BYTES, "application/octet-stream")
+        check_rokuga_digest(data, asset.get("digest"))
+        archive = zipfile.ZipFile(io.BytesIO(data))
     except RokugaError:
         raise
     except zipfile.BadZipFile:
@@ -1374,7 +1397,7 @@ def _make_window_class(tk, ttk, messagebox):
 
             self.delete_var = tk.BooleanVar(value=str(host.settings.get(SETTINGS_PREFIX + "allow_delete", "0")) == "1")
             ttk.Checkbutton(pad, variable=self.delete_var, command=self._toggle_delete,
-                            text="スマホから、変換済みの元ファイル(m2ts など)を削除できるようにする(ごみ箱には入りません。mkv/mp4 は消しません)"
+                            text="スマホから、変換済みの元ファイル(m2ts など)を削除できるようにする(mkv/mp4 は消しません)"
                             ).pack(anchor="w", pady=(0, 4))
 
             row = ttk.Frame(pad)
@@ -1431,7 +1454,8 @@ def _make_window_class(tk, ttk, messagebox):
             on = bool(self.delete_var.get())
             if on and not messagebox.askyesno(
                     "確認", "スマホから、変換済みの録画の元のファイル(m2ts など)を削除できるようにしますか?\n\n"
-                    "・削除したファイルは、ごみ箱に入らず、元に戻せません。\n"
+                    + ("・本体の設定のとおり、ごみ箱へ入れます。\n" if self.service.bridge.to_bin() else
+                       "・削除したファイルは、ごみ箱に入らず、元に戻せません(本体のメニュー「設定」で、ごみ箱へ入れるようにもできます)。\n") +
                     "・対象は、変換後の mkv/mp4 がいま実際にある録画だけです(mkv/mp4 は消しません)。\n"
                     "・合言葉を知っている相手なら、だれでも削除できるようになります。", icon="warning", parent=self):
                 self.delete_var.set(False)

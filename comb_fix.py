@@ -29,7 +29,7 @@ except ImportError:  # 画面なしで、判定の部分だけを使うとき用
     tk = None
 
 PLUGIN_API_VERSION = 1
-PLUGIN_VERSION = "2026.12.02.1"
+PLUGIN_VERSION = "2026.12.22.1"
 
 MENU_LABEL = "縞(コーミング)を直す..."
 OUT_SUFFIX = "_縞なし"
@@ -300,6 +300,18 @@ def run_ffmpeg(cmd, dst: str, duration, on_progress, set_proc, should_stop):
     return True, ""
 
 
+def space_problem(src: str, dst: str) -> str:
+    """出力先の空きが、目安(元のファイルの半分。エンコードしなおすので、実際の大きさは映像しだい)に足りないときの理由。足りていれば空"""
+    try:
+        need = os.path.getsize(src) // 2 + 64 * 1024 * 1024
+        free = shutil.disk_usage(os.path.dirname(dst) or ".").free
+    except OSError:
+        return ""
+    if free >= need:
+        return ""
+    return f"空き容量が足りません(必要 約{need // (1024 * 1024)} MB / 空き {free // (1024 * 1024)} MB)"
+
+
 def fix_one(ffmpeg: str, ffprobe, src: str, dst_wanted: str, mode: str, order: str, encoder: str, qp: int,
             trial: bool, reserved: set, on_status=lambda s: None, set_proc=lambda p: None,
             should_stop=lambda: False, strong: bool = False):
@@ -332,6 +344,9 @@ def fix_one(ffmpeg: str, ffprobe, src: str, dst_wanted: str, mode: str, order: s
     if trial:
         base, ext = os.path.splitext(dst_wanted)
         dst_wanted = base + "_お試し" + ext
+    problem = "" if trial else space_problem(src, dst_wanted)      # お試しは短いので、調べない
+    if problem:
+        return False, problem
     dst = unique_path(dst_wanted, reserved)
     ok, msg = False, ""
     # 字幕や音声が、出力の入れ物にそのまま入らない形式のことがある。そのときは、字幕なし → 音声を AAC に変換 → その両方、の順でやりなおす

@@ -36,7 +36,7 @@ import sys
 import threading
 
 PLUGIN_API_VERSION = 1
-PLUGIN_VERSION = "2026.12.02.2"
+PLUGIN_VERSION = "2026.12.22.1"
 
 MENU_LABEL = "音声の並びを直す..."
 WINDOW_TITLE = "音声の並びを直す(MKV / MP4)"
@@ -131,6 +131,16 @@ def remux_command(ffmpeg, src, dst):
             "-i", src, "-map", "0", "-c", "copy", "-max_interleave_delta", "0", "-ignore_unknown", dst]
 
 
+def check_free_space(path, need):
+    """path のあるドライブに、need バイトの空きがあるか。足りなければ ToolError(空きを調べられないときは、そのまま進む)"""
+    try:
+        free = shutil.disk_usage(os.path.dirname(path) or ".").free
+    except OSError:
+        return
+    if free < need:
+        raise ToolError(f"空き容量が足りません(必要 約{need // (1024 * 1024)} MB / 空き {free // (1024 * 1024)} MB)")
+
+
 def process_file(path, tools, options, app_module=None, log=lambda s: None, progress=lambda f: None,
                  should_stop=lambda: False, on_process=lambda p: None):
     mode, replace = options.get("mode", "need"), bool(options.get("replace"))
@@ -150,6 +160,7 @@ def process_file(path, tools, options, app_module=None, log=lambda s: None, prog
     final = path if replace else base + OUT_SUFFIX + ext
     if not replace and os.path.exists(final):
         raise ToolError(f"同じ名前のファイルが、すでにあります: {os.path.basename(final)}")
+    check_free_space(path, os.path.getsize(path) + 64 * 1024 * 1024)        # 詰め直すだけなので、元と同じくらい要る
     try:
         cmd = remux_command(tools["ffmpeg"], path, tmp)
         log("実行: " + subprocess.list2cmdline(cmd))

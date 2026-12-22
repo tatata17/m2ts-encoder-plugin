@@ -38,7 +38,7 @@ import sys
 import threading
 
 PLUGIN_API_VERSION = 1
-PLUGIN_VERSION = "2026.12.05.2"
+PLUGIN_VERSION = "2026.12.22.1"
 
 MENU_LABEL = "左右の音量差を直す..."
 WINDOW_TITLE = "左右の音量差を直す"
@@ -190,6 +190,16 @@ def text_db(pair):
     return " / ".join("無音" if v == float("-inf") else f"{v:.1f}" for v in pair) + " dB"
 
 
+def check_free_space(path, need):
+    """path のあるドライブに、need バイトの空きがあるか。足りなければ ToolError(空きを調べられないときは、そのまま進む)"""
+    try:
+        free = shutil.disk_usage(os.path.dirname(path) or ".").free
+    except OSError:
+        return
+    if free < need:
+        raise ToolError(f"空き容量が足りません(必要 約{need // (1024 * 1024)} MB / 空き {free // (1024 * 1024)} MB)")
+
+
 def process_file(path, tools, options, app_module=None, log=lambda s: None, progress=lambda f: None,
                  should_stop=lambda: False, on_process=lambda p: None):
     info = probe(tools["ffprobe"], path)
@@ -218,6 +228,7 @@ def process_file(path, tools, options, app_module=None, log=lambda s: None, prog
     target = output_path_for(path)
     if os.path.exists(target):
         raise ToolError(f"同じ名前のファイルが、すでにあります: {os.path.basename(target)}")
+    check_free_space(target, os.path.getsize(path) + 64 * 1024 * 1024)      # 映像はそのまま写すので、元と同じくらい要る
     base, ext = os.path.splitext(target)
     tmp = base + TEMP_MARK.rstrip(".") + ext
     notes = []
