@@ -55,3 +55,25 @@ plugins/
 - DIGA関連プラグインを使う場合は、対応するレコーダーとネットワーク環境が必要です。
 
 ※ `credentials.env` にはDTCP-IP接続に必要な資格情報が含まれます。第三者に公開・共有しないでください。
+
+## ライセンス
+
+[MIT ライセンス](LICENSE)です。自由に使って、改造して、配布してかまいません(連絡は不要です。配るときは、`LICENSE` の文を一緒に付けてください。無保証です)。
+
+ただし、次のものは、それぞれの作者のライセンスに従います。
+
+- pydtcpip(`diga_keyregen_bundle/` と、`diga_plugin.py` に同梱): Copyright (c) 2026 tsukumi / MIT([ライセンス文](diga_keyregen_bundle/LICENSE-pydtcpip.txt))
+- `diga_support/dtcp-keyRegister.py`: CC0-1.0
+
+## 開発者向け: 自動テスト
+
+元のファイルが失われないか、などを、機械で確かめます。GitHub に上げると、Windows と Linux で自動的に実行されます。
+
+```text
+python tests/run_tests.py
+```
+
+- その場で作った数秒〜数十秒の動画で試します。本物の録画や設定には、さわりません。画面も開きません。
+- 動画を使う項目には、`ffmpeg` / `ffprobe` が必要です(PATH に無ければ、その項目だけ、とばします)。
+- DIGA関連のプラグインは、一覧(`plugins.json`)との食い違いと構文だけを見ます。実行はしません。
+- プラグインを変えたら、`PLUGIN_VERSION` を上げて `python tools/make_manifest.py` を実行してから、テストしてください。
